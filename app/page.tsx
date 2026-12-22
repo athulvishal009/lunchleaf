@@ -1,4 +1,5 @@
 import type { Viewport } from "next";
+import Link from "next/link";
 import Script from "next/script";
 import "./styles.css";
 
@@ -46,13 +47,13 @@ export default function HomePage() {
           >
             ♧ <span id="cartCount">0</span>
           </button>
-          <button
+          <Link
+            href="/login"
             className="button button-outline button-small"
-            id="loginButton"
-            type="button"
           >
             Sign in
-          </button>
+          </Link>
+          <button id="loginButton" type="button" hidden aria-hidden="true" />
         </div>
       </header>
 
