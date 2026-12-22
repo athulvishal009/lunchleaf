@@ -10,11 +10,36 @@ export const viewport: Viewport = {
 export default function HomePage() {
   return (
     <>
-      <div className="preview-ribbon">
-        <span className="pulse" /> INTERACTIVE WEBSITE PREVIEW{" "}
-        <span className="ribbon-note">
-          Sample bookings and payments stay on this device only
-        </span>
+      <div className="ll-ticker" aria-label="Lunch Leaf — Wrapped with Love">
+        <div className="ll-ticker-track">
+          {[0, 1].map((group) => (
+            <div
+              key={group}
+              className="ll-ticker-group"
+              aria-hidden={group === 1 ? "true" : undefined}
+            >
+              {[0, 1, 2, 3, 4, 5].map((item) => (
+                <span key={item} className="ll-ticker-item">
+                  <svg
+                    className="ll-ticker-leaf"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M17 8C8 10 5.9 16.17 3.82 21.34l1.89.66.95-2.3c.48.17.98.3 1.34.3C19 20 22 3 22 3c-1 2-8 2.25-13 3.25S2 11.5 2 13.5s1.75 3.75 1.75 3.75C7 8 17 8 17 8Z"
+                      fill="currentColor"
+                    />
+                  </svg>
+                  <strong className="ll-ticker-brand">Lunch Leaf</strong>
+                  <span className="ll-ticker-sep" aria-hidden="true">•</span>
+                  <span className="ll-ticker-tagline">Wrapped with Love</span>
+                  <span className="ll-ticker-sep" aria-hidden="true">•</span>
+                </span>
+              ))}
+            </div>
+          ))}
+        </div>
       </div>
 
       <header className="site-header">
