@@ -1,7 +1,7 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
 export type UserRole = 'guest' | 'host' | 'admin';
-export type ApprovalStatus = 'pending_approval' | 'verified' | 'suspended';
+export type ApprovalStatus = 'pending_approval' | 'verified' | 'approved' | 'suspended';
 export type BookingStatus = 'pending' | 'confirmed' | 'completed' | 'cancelled';
 export type PaymentMethod = 'upi' | 'card' | 'netbanking';
 export type PaymentStatus = 'pending' | 'advance_paid' | 'paid' | 'refunded';
@@ -137,10 +137,44 @@ export function getRoleDashboardPath(role: UserRole | string): string {
 }
 
 export function normalizeRole(value: unknown): UserRole {
-  if (value === 'host' || value === 'admin' || value === 'guest') {
-    return value;
+  const normalized = String(value ?? '').trim().toLowerCase();
+  if (normalized === 'host' || normalized === 'admin' || normalized === 'guest') {
+    return normalized;
   }
   return 'guest';
+}
+
+export function isAdminRoleValue(
+  roleValue: unknown,
+  isAdminFlag?: unknown
+): boolean {
+  if (isAdminFlag === true) return true;
+  return String(roleValue ?? '').trim().toLowerCase() === 'admin';
+}
+
+export function isApprovalSatisfied(
+  role: UserRole,
+  approvalStatus: unknown
+): boolean {
+  if (role === 'admin') return true;
+  const status = String(approvalStatus ?? '').trim().toLowerCase();
+  return status === 'verified' || status === 'approved';
+}
+
+export function resolveUserRole(
+  profileRow: { role?: unknown; is_admin?: unknown } | null | undefined,
+  metadataRole: unknown
+): UserRole {
+  if (profileRow) {
+    if (isAdminRoleValue(profileRow.role, profileRow.is_admin)) {
+      return 'admin';
+    }
+    const rawProfileRole = String(profileRow.role ?? '').trim();
+    if (rawProfileRole) {
+      return normalizeRole(rawProfileRole);
+    }
+  }
+  return normalizeRole(metadataRole);
 }
 
 export function formatSupabaseError(err: unknown, fallback = 'Something went wrong.'): string {
