@@ -3,6 +3,13 @@
 import React, { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
+import { createClient } from '@supabase/supabase-js';
+
+// Supabase Client Initialize ചെയ്യുന്നു
+const supabase = createClient(
+  process.env.NEXT_PUBLIC_SUPABASE_URL!,
+  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
+);
 
 export default function Login() {
   const [role, setRole] = useState<'guest' | 'host' | 'admin'>('guest');
@@ -15,12 +22,11 @@ export default function Login() {
   const [fullName, setFullName] = useState('');
   const [otp, setOtp] = useState('');
 
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
 
   const router = useRouter();
-
-  const DEMO_OTP = '123456';
 
   const resetMessages = () => {
     setError('');
@@ -34,85 +40,174 @@ export default function Login() {
     resetMessages();
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     resetMessages();
+    setLoading(true);
 
-    // 1. Forgot password flow (Guest & Host)
-    if (isForgotPassword && role !== 'admin') {
-      if (!email.trim()) {
-        setError('Please enter your registered email address.');
-        return;
-      }
-      setSuccessMsg(
-        `Password reset instructions have been sent to ${email}. Please check your inbox.`
-      );
-      return;
-    }
-
-    // 2. Email OTP Verification step (Guest & Host Registration)
-    if (isOtpStep && role !== 'admin') {
-      if (otp.trim() === DEMO_OTP) {
-        localStorage.setItem(
-          'll_user',
-          JSON.stringify({ role, name: fullName.trim(), email: email.trim() })
+    try {
+      // 1. Forgot password flow (Guest & Host)
+      if (isForgotPassword && role !== 'admin') {
+        if (!email.trim()) {
+          setError('Please enter your registered email address.');
+          setLoading(false);
+          return;
+        }
+        const { error: resetError } = await supabase.auth.resetPasswordForEmail(
+          email.trim(),
+          {
+            redirectTo: `${window.location.origin}/reset-password`,
+          }
         );
 
-        if (role === 'guest') {
-          router.push('/');
+        if (resetError) {
+          setError(resetError.message);
         } else {
+          setSuccessMsg(
+            `Password reset instructions have been sent to ${email}. Please check your inbox.`
+          );
+        }
+        setLoading(false);
+        return;
+      }
+
+      // 2. Email OTP Verification step (Guest & Host Registration)
+      if (isOtpStep && role !== 'admin') {
+        const { data, error: verifyError } = await supabase.auth.verifyOtp({
+          email: email.trim(),
+          token: otp.trim(),
+          type: 'signup',
+        });
+
+        if (verifyError) {
+          setError(verifyError.message || 'Invalid OTP. Please enter the 6-digit code sent to your email.');
+          setLoading(false);
+          return;
+        }
+
+        if (data.user) {
+          localStorage.setItem(
+            'll_user',
+            JSON.stringify({
+              id: data.user.id,
+              role,
+              name: fullName.trim(),
+              email: email.trim(),
+            })
+          );
+
+          if (role === 'guest') {
+            router.push('/');
+          } else {
+            router.push('/host-dashboard');
+          }
+        }
+        setLoading(false);
+        return;
+      }
+
+      // 3. Admin fixed credentials check
+      if (role === 'admin') {
+        if (email === 'admin@lunchleaf.com' && password === 'admin123') {
+          localStorage.setItem(
+            'll_user',
+            JSON.stringify({ role: 'admin', name: 'Admin', email: email.trim() })
+          );
+          router.push('/admin-portal');
+        } else {
+          setError('Invalid Admin credentials. Please check your email and password.');
+        }
+        setLoading(false);
+        return;
+      }
+
+      // 4. Guest & Host Registration -> Send real OTP via Supabase
+      if (isSignUp) {
+        if (!fullName.trim()) {
+          setError('Please enter your full name.');
+          setLoading(false);
+          return;
+        }
+
+        const { error: signUpError } = await supabase.auth.signUp({
+          email: email.trim(),
+          password,
+          options: {
+            data: {
+              full_name: fullName.trim(),
+              role,
+            },
+          },
+        });
+
+        if (signUpError) {
+          setError(signUpError.message);
+          setLoading(false);
+          return;
+        }
+
+        setIsOtpStep(true);
+        setSuccessMsg(`A 6-digit verification OTP has been sent to ${email}.`);
+        setLoading(false);
+        return;
+      }
+
+      // 5. Guest & Host Sign In via Supabase
+      const { data: signInData, error: signInError } =
+        await supabase.auth.signInWithPassword({
+          email: email.trim(),
+          password,
+        });
+
+      if (signInError) {
+        setError(signInError.message);
+        setLoading(false);
+        return;
+      }
+
+      if (signInData.user) {
+        const userRole = signInData.user.user_metadata?.role || role;
+        const userName = signInData.user.user_metadata?.full_name || '';
+
+        localStorage.setItem(
+          'll_user',
+          JSON.stringify({
+            id: signInData.user.id,
+            role: userRole,
+            name: userName,
+            email: signInData.user.email,
+          })
+        );
+
+        if (userRole === 'guest') {
+          router.push('/');
+        } else if (userRole === 'host') {
           router.push('/host-dashboard');
         }
-      } else {
-        setError('Invalid OTP. Please enter the 6-digit code sent to your email.');
       }
-      return;
-    }
-
-    // 3. Admin fixed credentials check
-    if (role === 'admin') {
-      if (email === 'admin@lunchleaf.com' && password === 'admin123') {
-        localStorage.setItem(
-          'll_user',
-          JSON.stringify({ role: 'admin', name: 'Admin', email: email.trim() })
-        );
-        router.push('/admin-portal');
-      } else {
-        setError('Invalid Admin credentials. Please check your email and password.');
-      }
-      return;
-    }
-
-    // 4. Guest & Host Registration -> Move to Email OTP step
-    if (isSignUp) {
-      if (!fullName.trim()) {
-        setError('Please enter your full name.');
-        return;
-      }
-      setIsOtpStep(true);
-      setSuccessMsg(
-        `A 6-digit verification OTP has been sent to ${email}.)`
-      );
-      return;
-    }
-
-    // 5. Guest & Host Sign In
-    localStorage.setItem(
-      'll_user',
-      JSON.stringify({ role, email: email.trim() })
-    );
-
-    if (role === 'guest') {
-      router.push('/');
-    } else if (role === 'host') {
-      router.push('/host-dashboard');
+    } catch (err) {
+      setError('Something went wrong. Please try again.');
+    } finally {
+      setLoading(false);
     }
   };
 
-  const handleResendOtp = () => {
+  const handleResendOtp = async () => {
     resetMessages();
     setOtp('');
-    setSuccessMsg(`A new OTP has been resent to ${email}.`);
+    setLoading(true);
+
+    const { error: resendError } = await supabase.auth.resend({
+      type: 'signup',
+      email: email.trim(),
+    });
+
+    if (resendError) {
+      setError(resendError.message);
+    } else {
+      setSuccessMsg(`A new OTP has been resent to ${email}.`);
+    }
+    setLoading(false);
   };
 
   return (
@@ -325,13 +420,17 @@ export default function Login() {
           cursor: pointer;
           transition: background-color 0.2s ease;
         }
-        .ll-submit:hover {
+        .ll-submit:hover:not(:disabled) {
           background-color: #122B25;
+        }
+        .ll-submit:disabled {
+          opacity: 0.65;
+          cursor: not-allowed;
         }
         .ll-submit.amber {
           background-color: #D97706;
         }
-        .ll-submit.amber:hover {
+        .ll-submit.amber:hover:not(:disabled) {
           background-color: #B45309;
         }
         .ll-secondary-action {
@@ -446,8 +545,8 @@ export default function Login() {
                   required
                 />
 
-                <button type="submit" className="ll-submit">
-                  Verify & Create Account
+                <button type="submit" className="ll-submit" disabled={loading}>
+                  {loading ? 'Verifying...' : 'Verify & Create Account'}
                 </button>
 
                 <div className="ll-otp-actions">
@@ -466,6 +565,7 @@ export default function Login() {
                     type="button"
                     onClick={handleResendOtp}
                     className="ll-text-btn"
+                    disabled={loading}
                   >
                     Resend OTP
                   </button>
@@ -528,8 +628,11 @@ export default function Login() {
                 <button
                   type="submit"
                   className={`ll-submit ${role === 'admin' ? 'amber' : ''}`}
+                  disabled={loading}
                 >
-                  {role === 'admin'
+                  {loading
+                    ? 'Please wait...'
+                    : role === 'admin'
                     ? 'Authenticate Creator'
                     : isForgotPassword
                     ? 'Send Reset Link'
