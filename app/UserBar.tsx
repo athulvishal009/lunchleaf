@@ -1,8 +1,9 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
+import { signOut as nextAuthSignOut, useSession } from 'next-auth/react';
 import {
   supabase,
   getRoleDashboardPath,
@@ -17,6 +18,17 @@ interface ActiveUser {
   name: string;
   email: string;
   role: UserRole;
+  image?: string;
+  provider?: 'supabase' | 'google';
+}
+
+function dispatchAuthChanged(user: ActiveUser | null, source: 'userbar' | 'appjs' = 'userbar') {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(
+    new CustomEvent('ll:auth-changed', {
+      detail: { user, source },
+    })
+  );
 }
 
 function buildUserFromMetadata(
@@ -34,15 +46,35 @@ function buildUserFromMetadata(
     name: fullName,
     email: email || '',
     role: normalizeRole(metadata?.role),
+    provider: 'supabase',
   };
 }
 
 export function UserBar() {
-  const [user, setUser] = useState<ActiveUser | null>(null);
-  const [checking, setChecking] = useState(true);
+  const [supabaseUser, setSupabaseUser] = useState<ActiveUser | null>(null);
+  const [supabaseChecked, setSupabaseChecked] = useState(false);
+  const { data: nextAuthSession, status: nextAuthStatus } = useSession();
   const pathname = usePathname();
   const router = useRouter();
   const { locale, toggleLocale, t } = useI18n();
+
+  const googleUser = useMemo<ActiveUser | null>(() => {
+    if (nextAuthStatus !== 'authenticated' || !nextAuthSession?.user?.email) {
+      return null;
+    }
+    const email = nextAuthSession.user.email;
+    return {
+      id: email,
+      name: nextAuthSession.user.name?.trim() || email.split('@')[0] || 'Guest',
+      email,
+      image: nextAuthSession.user.image || undefined,
+      role: 'guest',
+      provider: 'google',
+    };
+  }, [nextAuthSession, nextAuthStatus]);
+
+  const user = supabaseUser ?? googleUser;
+  const checking = !supabaseChecked && nextAuthStatus === 'loading';
 
   const resolveProfile = useCallback(
     async (
@@ -76,6 +108,7 @@ export function UserBar() {
                 : fallback.name,
             email: data.email || fallback.email,
             role: resolveUserRole(data, metadata?.role),
+            provider: 'supabase',
           };
         }
       } catch (err) {
@@ -97,25 +130,19 @@ export function UserBar() {
           session.user.email,
           session.user.user_metadata
         );
-        setUser(optimistic);
-        setChecking(false);
+        setSupabaseUser(optimistic);
+        setSupabaseChecked(true);
 
         void resolveProfile(
           session.user.id,
           session.user.email,
           session.user.user_metadata
         ).then((resolved) => {
-          setUser(resolved);
-          try {
-            localStorage.setItem('ll_user', JSON.stringify(resolved));
-          } catch {}
+          setSupabaseUser(resolved);
         });
       } else if (event === 'SIGNED_OUT') {
-        try {
-          localStorage.removeItem('ll_user');
-        } catch {}
-        setUser(null);
-        setChecking(false);
+        setSupabaseUser(null);
+        setSupabaseChecked(true);
       }
     });
 
@@ -124,7 +151,7 @@ export function UserBar() {
     };
   }, [resolveProfile]);
 
-  // Verify current session on navigation
+  // Verify current Supabase session on navigation
   useEffect(() => {
     let isActive = true;
 
@@ -143,18 +170,15 @@ export function UserBar() {
             session.user.user_metadata
           );
           if (!isActive) return;
-          setUser(resolved);
-          try {
-            localStorage.setItem('ll_user', JSON.stringify(resolved));
-          } catch {}
+          setSupabaseUser(resolved);
           return;
         }
 
-        setUser(null);
+        setSupabaseUser(null);
       } catch {
-        if (isActive) setUser(null);
+        if (isActive) setSupabaseUser(null);
       } finally {
-        if (isActive) setChecking(false);
+        if (isActive) setSupabaseChecked(true);
       }
     };
 
@@ -165,14 +189,66 @@ export function UserBar() {
     };
   }, [pathname, resolveProfile]);
 
-  const handleSignOut = async () => {
+  // Broadcast merged auth state (Supabase or NextAuth Google) to localStorage and public/app.js
+  useEffect(() => {
+    if (!supabaseChecked && nextAuthStatus === 'loading') return;
+
     try {
-      await supabase.auth.signOut();
+      if (user) {
+        localStorage.setItem('ll_user', JSON.stringify(user));
+      } else {
+        const existingRaw = localStorage.getItem('ll_user');
+        if (existingRaw) {
+          const existing = JSON.parse(existingRaw) as { provider?: string } | null;
+          if (!existing || existing.provider === 'supabase' || existing.provider === 'google') {
+            localStorage.removeItem('ll_user');
+          }
+        }
+      }
     } catch {}
+
+    dispatchAuthChanged(user, 'userbar');
+  }, [user, supabaseChecked, nextAuthStatus]);
+
+  // Listen for sign-out triggered from homepage modal (public/app.js)
+  useEffect(() => {
+    const handleExternalAuth = (event: Event) => {
+      const custom = event as CustomEvent<{ user?: ActiveUser | null; source?: string }>;
+      if (custom.detail?.source !== 'appjs') return;
+      if (custom.detail.user === null) {
+        if (supabaseUser) {
+          void supabase.auth.signOut().catch(() => {});
+          setSupabaseUser(null);
+        }
+        if (nextAuthStatus === 'authenticated') {
+          void nextAuthSignOut({ redirect: false }).catch(() => {});
+        }
+      }
+    };
+
+    window.addEventListener('ll:auth-changed', handleExternalAuth);
+    return () => {
+      window.removeEventListener('ll:auth-changed', handleExternalAuth);
+    };
+  }, [supabaseUser, nextAuthStatus]);
+
+  const handleSignOut = async () => {
+    const tasks: Promise<unknown>[] = [];
+    if (supabaseUser) {
+      tasks.push(supabase.auth.signOut().catch(() => {}));
+    }
+    if (nextAuthStatus === 'authenticated') {
+      tasks.push(nextAuthSignOut({ redirect: false }).catch(() => {}));
+    }
+    await Promise.all(tasks);
+
     try {
       localStorage.removeItem('ll_user');
+      sessionStorage.removeItem('ll_pending_booking');
     } catch {}
-    setUser(null);
+
+    setSupabaseUser(null);
+    dispatchAuthChanged(null, 'userbar');
     router.push('/login');
     router.refresh();
   };
@@ -182,7 +258,11 @@ export function UserBar() {
     return null;
   }
 
-  const dashboardHref = user ? getRoleDashboardPath(user.role) : '/login';
+  const dashboardHref = user
+    ? user.provider === 'google'
+      ? '/#booking'
+      : getRoleDashboardPath(user.role)
+    : '/login';
   const dashboardLabel =
     user?.role === 'host'
       ? t('hostDashboard')
