@@ -607,7 +607,8 @@ function AdminPortalContent({ profile }: { profile: Profile }) {
                           <button
                             type="button"
                             className="ll-btn ll-btn-primary ll-btn-sm"
-                            disabled={updatingId === u.id}
+                            disabled={updatingId === u.id || u.approval_status === 'verified'}
+                            title={u.approval_status === 'verified' ? 'Already verified' : undefined}
                             onClick={() => void handleKycDecision(u, 'verified')}
                           >
                             {updatingId === u.id ? 'Saving...' : 'Approve'}
@@ -675,14 +676,16 @@ function AdminPortalContent({ profile }: { profile: Profile }) {
                       </td>
                       <td>
                         <div className="ll-btn-row">
-                          <button
-                            type="button"
-                            className="ll-btn ll-btn-primary ll-btn-sm"
-                            disabled={updatingId === h.id}
-                            onClick={() => void handleHostApproval(h.id, 'verified', true)}
-                          >
-                            {updatingId === h.id ? 'Saving...' : t('approveHost')}
-                          </button>
+                          {!h.id_verified && (
+                            <button
+                              type="button"
+                              className="ll-btn ll-btn-primary ll-btn-sm"
+                              disabled={updatingId === h.id}
+                              onClick={() => void handleHostApproval(h.id, 'verified', true)}
+                            >
+                              {updatingId === h.id ? 'Saving...' : t('approveHost')}
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="ll-btn ll-btn-outline ll-btn-sm"
