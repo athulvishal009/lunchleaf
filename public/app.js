@@ -53,27 +53,69 @@ function savePendingBooking(returnHash){
     sessionStorage.setItem(PENDING_BOOKING_KEY, JSON.stringify(payload));
   }catch{}
 }
+function buildLoginRedirectUrl(returnHash){
+  const target = returnHash || '#booking';
+  const params = new URLSearchParams();
+  params.set('next', '/' + (target.startsWith('#') ? target : '#' + target));
+  if(target === '#booking'){
+    const dateInput = $('#bookingDate');
+    const guestInput = $('#guestCount');
+    const checkedDiet = $('input[name="diningType"]:checked');
+    if(dateInput && dateInput.value) params.set('bookingDate', dateInput.value);
+    if(guestInput && guestInput.value) params.set('guestCount', guestInput.value);
+    if(selectedSlot) params.set('slot', selectedSlot);
+    if(checkedDiet && checkedDiet.value) params.set('diningType', checkedDiet.value);
+  }
+  return '/login?' + params.toString();
+}
 function restorePendingBooking(){
   try{
+    let saved = null;
     const raw = sessionStorage.getItem(PENDING_BOOKING_KEY);
-    if(!raw) return false;
-    const saved = JSON.parse(raw);
-    if(!saved || typeof saved !== 'object') return false;
-    if(saved.savedAt && Date.now() - saved.savedAt > 30 * 60 * 1000){
-      sessionStorage.removeItem(PENDING_BOOKING_KEY);
-      return false;
+    if(raw){
+      const parsed = JSON.parse(raw);
+      if(parsed && typeof parsed === 'object'){
+        if(!parsed.savedAt || Date.now() - parsed.savedAt <= 30 * 60 * 1000){
+          saved = parsed;
+        }else{
+          sessionStorage.removeItem(PENDING_BOOKING_KEY);
+        }
+      }
     }
-    if(saved.date && $('#bookingDate')) $('#bookingDate').value = saved.date;
-    if(saved.guestCount && $('#guestCount')) $('#guestCount').value = String(saved.guestCount);
-    if(saved.slot){ selectedSlot = saved.slot; renderSlots(); }
-    if(saved.diningType){
-      const radio = $$(`input[name="diningType"]`).find(r => r.value === saved.diningType);
+    const urlParams = new URLSearchParams(window.location.search);
+    const urlDate = urlParams.get('bookingDate');
+    const urlGuests = urlParams.get('guestCount');
+    const urlSlot = urlParams.get('slot');
+    const urlDiet = urlParams.get('diningType');
+    const hasUrlBooking = Boolean(urlDate || urlGuests || urlSlot || urlDiet);
+    if(!saved && !hasUrlBooking) return false;
+
+    const merged = {
+      date: (saved && saved.date) || urlDate || '',
+      guestCount: (saved && saved.guestCount) || urlGuests || '',
+      slot: (saved && saved.slot) || urlSlot || '',
+      diningType: (saved && saved.diningType) || urlDiet || '',
+      specialRequest: saved && typeof saved.specialRequest === 'string' ? saved.specialRequest : '',
+      returnTo: (saved && saved.returnTo) || (hasUrlBooking ? '#booking' : '')
+    };
+
+    if(merged.date && $('#bookingDate')) $('#bookingDate').value = merged.date;
+    if(merged.guestCount && $('#guestCount')) $('#guestCount').value = String(merged.guestCount);
+    if(merged.slot){ selectedSlot = merged.slot; renderSlots(); }
+    if(merged.diningType){
+      const radio = $$(`input[name="diningType"]`).find(r => r.value === merged.diningType);
       if(radio) radio.checked = true;
     }
-    if(typeof saved.specialRequest === 'string' && $('#specialRequest')) $('#specialRequest').value = saved.specialRequest;
+    if(merged.specialRequest && $('#specialRequest')) $('#specialRequest').value = merged.specialRequest;
     mealEstimate();
     sessionStorage.removeItem(PENDING_BOOKING_KEY);
-    if(saved.returnTo === '#booking' && $('#booking')){
+
+    if(hasUrlBooking){
+      ['bookingDate','guestCount','slot','diningType'].forEach(k=>urlParams.delete(k));
+      const cleanQuery = urlParams.toString();
+      history.replaceState(null,'',window.location.pathname+(cleanQuery?'?'+cleanQuery:'')+window.location.hash);
+    }
+    if(merged.returnTo === '#booking' && $('#booking')){
       setTimeout(()=>$('#booking').scrollIntoView({behavior:'smooth'}), 150);
     }
     return true;
@@ -117,8 +159,7 @@ function submitBooking(e){
   const user=getActiveUser();
   if(!user||user.role!=='guest'){
     savePendingBooking('#booking');
-    showSignIn('Please sign in as a guest to continue with your booking. Your selected date, slot, and meal preference are saved.','#booking');
-    toast('Please sign in as a guest to continue');
+    window.location.assign(buildLoginRedirectUrl('#booking'));
     return;
   }
   if(!selectedSlot){toast('Please select an available time slot');return;}

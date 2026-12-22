@@ -25,9 +25,48 @@ export default function Login() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
+  const [postLoginTarget, setPostLoginTarget] = useState<string | null>(null);
 
   const router = useRouter();
   const { locale, toggleLocale, t } = useI18n();
+
+  // Preserve safe return URL and booking selections passed from /#booking
+  useEffect(() => {
+    const queryParams = new URLSearchParams(window.location.search);
+    const rawNext = queryParams.get('next');
+    const bookingDate = queryParams.get('bookingDate');
+    const guestCount = queryParams.get('guestCount');
+    const slot = queryParams.get('slot');
+    const diningType = queryParams.get('diningType');
+
+    if (bookingDate || guestCount || slot || diningType) {
+      try {
+        const existingRaw = sessionStorage.getItem('ll_pending_booking');
+        const existing = existingRaw ? (JSON.parse(existingRaw) as Record<string, unknown>) : {};
+        sessionStorage.setItem(
+          'll_pending_booking',
+          JSON.stringify({
+            ...existing,
+            date: bookingDate || existing.date || '',
+            guestCount: guestCount || existing.guestCount || '2',
+            slot: slot || existing.slot || '',
+            diningType: diningType || existing.diningType || 'Veg',
+            returnTo: '#booking',
+            savedAt: Date.now(),
+          })
+        );
+      } catch {}
+    }
+
+    if (rawNext && rawNext.startsWith('/') && !rawNext.startsWith('//')) {
+      const targetUrl = new URL(rawNext, window.location.origin);
+      if (bookingDate) targetUrl.searchParams.set('bookingDate', bookingDate);
+      if (guestCount) targetUrl.searchParams.set('guestCount', guestCount);
+      if (slot) targetUrl.searchParams.set('slot', slot);
+      if (diningType) targetUrl.searchParams.set('diningType', diningType);
+      setPostLoginTarget(`${targetUrl.pathname}${targetUrl.search}${targetUrl.hash}`);
+    }
+  }, []);
 
   // Handle email verification return messages
   useEffect(() => {
@@ -69,6 +108,11 @@ export default function Login() {
   };
 
   const redirectByRole = (userRole: UserRole) => {
+    if (userRole === 'guest' && postLoginTarget) {
+      router.push(postLoginTarget);
+      router.refresh();
+      return;
+    }
     router.push(getRoleDashboardPath(userRole));
     router.refresh();
   };
@@ -218,6 +262,7 @@ export default function Login() {
               role,
               name: fullName.trim(),
               email: email.trim(),
+              provider: 'supabase',
             })
           );
           redirectByRole(role);
@@ -284,6 +329,7 @@ export default function Login() {
             role: profileInfo.role,
             name: userName,
             email: signInData.user.email,
+            provider: 'supabase',
           })
         );
 
