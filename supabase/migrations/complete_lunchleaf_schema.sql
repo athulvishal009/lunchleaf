@@ -338,6 +338,15 @@ where not exists (
   select 1 from public.profiles p where p.id = u.id
 );
 
+-- Explicit schema & table grants (RLS policies below still enforce row-level access)
+grant usage on schema public to anon, authenticated;
+grant select, insert, update on table public.profiles to authenticated;
+grant select, insert, update, delete on table public.listings to authenticated;
+grant select, insert, update on table public.bookings to authenticated;
+grant select, insert on table public.messages to authenticated;
+grant execute on function public.is_admin() to authenticated;
+grant execute on function public.is_verified_host(uuid) to anon, authenticated;
+
 -- ----------------------------------------------------------------------------
 -- 4. ROW LEVEL SECURITY (RLS)
 -- ----------------------------------------------------------------------------
