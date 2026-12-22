@@ -11,6 +11,7 @@ import {
   type Booking,
   type Listing,
   type Profile,
+  type VerificationStatus,
 } from '@/lib/supabase';
 import { useI18n } from '@/lib/i18n';
 import '@/lib/portal.css';
@@ -25,7 +26,7 @@ function csvEscape(value: string | number | null | undefined): string {
 
 function AdminPortalContent({ profile }: { profile: Profile }) {
   const { t } = useI18n();
-  const [tab, setTab] = useState<'hosts' | 'listings' | 'ledger'>('hosts');
+  const [tab, setTab] = useState<'hosts' | 'kyc' | 'listings' | 'ledger'>('hosts');
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [listings, setListings] = useState<Listing[]>([]);
   const [bookings, setBookings] = useState<Booking[]>([]);
@@ -51,7 +52,7 @@ function AdminPortalContent({ profile }: { profile: Profile }) {
       const [profilesRes, listingsRes, bookingsRes] = await Promise.all([
         supabase
           .from('profiles')
-          .select('id, full_name, email, phone, role, approval_status, id_verified, created_at')
+          .select('*')
           .order('created_at', { ascending: false }),
         supabase
           .from('listings')
@@ -141,6 +142,46 @@ function AdminPortalContent({ profile }: { profile: Profile }) {
       await loadData();
     } catch (err) {
       setError(formatSupabaseError(err, 'Could not update ID verification.'));
+    }
+  };
+
+  const handleKycDecision = async (target: Profile, decision: VerificationStatus) => {
+    setError('');
+    setSuccess('');
+    try {
+      const updates: { verification_status: VerificationStatus; id_verified: boolean } = {
+        verification_status: decision,
+        id_verified: decision === 'verified',
+      };
+      const { error: updateError } = await supabase
+        .from('profiles')
+        .update(updates)
+        .eq('id', target.id);
+      if (updateError) throw updateError;
+      setSuccess(`${target.full_name || target.email} KYC marked as ${decision}.`);
+      await loadData();
+    } catch (err) {
+      setError(formatSupabaseError(err, 'Could not update KYC status.'));
+    }
+  };
+
+  const handleViewVerificationDoc = async (path: string | null | undefined) => {
+    if (!path) return;
+    setError('');
+    try {
+      if (/^https?:\/\//i.test(path)) {
+        window.open(path, '_blank', 'noopener,noreferrer');
+        return;
+      }
+      const { data, error: signError } = await supabase.storage
+        .from('verification-docs')
+        .createSignedUrl(path, 300);
+      if (signError || !data?.signedUrl) {
+        throw new Error(signError?.message || 'Could not generate signed preview URL.');
+      }
+      window.open(data.signedUrl, '_blank', 'noopener,noreferrer');
+    } catch (err) {
+      setError(formatSupabaseError(err, 'Could not open verification document.'));
     }
   };
 
@@ -284,6 +325,14 @@ function AdminPortalContent({ profile }: { profile: Profile }) {
 
   const guests = profiles.filter((p) => p.role === 'guest');
   const hosts = profiles.filter((p) => p.role === 'host');
+  const kycCandidates = profiles.filter(
+    (p) =>
+      p.verification_status === 'pending' ||
+      p.verification_status === 'verified' ||
+      p.verification_status === 'rejected' ||
+      Boolean(p.fssai_license_url || p.fssai_number || p.govt_id_url || p.selfie_url)
+  );
+  const pendingKycCount = kycCandidates.filter((p) => p.verification_status === 'pending').length;
   const activeListingsCount = listings.filter((l) => l.is_active).length;
   const totalRevenue = bookings
     .filter((b) => b.booking_status !== 'cancelled')
@@ -353,6 +402,18 @@ function AdminPortalContent({ profile }: { profile: Profile }) {
           </button>
           <button
             type="button"
+            className={`ll-portal-tab ${tab === 'kyc' ? 'active' : ''}`}
+            onClick={() => setTab('kyc')}
+          >
+            KYC Review ({kycCandidates.length})
+            {pendingKycCount > 0 && (
+              <span className="ll-badge-unread" style={{ marginLeft: 6 }}>
+                {pendingKycCount}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
             className={`ll-portal-tab ${tab === 'listings' ? 'active' : ''}`}
             onClick={() => setTab('listings')}
           >
@@ -369,6 +430,108 @@ function AdminPortalContent({ profile }: { profile: Profile }) {
 
         {loading ? (
           <div className="ll-empty">{t('loading')}</div>
+        ) : tab === 'kyc' ? (
+          kycCandidates.length === 0 ? (
+            <div className="ll-empty">
+              No Host or Guest KYC documents have been submitted yet.
+            </div>
+          ) : (
+            <div className="ll-table-wrap">
+              <table className="ll-table">
+                <thead>
+                  <tr>
+                    <th>User</th>
+                    <th>Role</th>
+                    <th>KYC Status</th>
+                    <th>FSSAI / Documents</th>
+                    <th>Review Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {kycCandidates.map((u) => (
+                    <tr key={u.id}>
+                      <td>
+                        <strong>{u.full_name || 'User'}</strong>
+                        <div>
+                          <small style={{ color: '#64746E' }}>{u.email}</small>
+                        </div>
+                      </td>
+                      <td>
+                        <span className="ll-badge ll-badge-slate">{u.role}</span>
+                      </td>
+                      <td>
+                        <span
+                          className={`ll-badge ${
+                            u.verification_status === 'verified'
+                              ? 'll-badge-green'
+                              : u.verification_status === 'rejected'
+                              ? 'll-badge-red'
+                              : 'll-badge-amber'
+                          }`}
+                        >
+                          {u.verification_status || 'unverified'}
+                        </span>
+                      </td>
+                      <td>
+                        <div className="ll-btn-row">
+                          {u.fssai_number && (
+                            <span className="ll-badge ll-badge-slate">
+                              FSSAI: {u.fssai_number}
+                            </span>
+                          )}
+                          {u.fssai_license_url && (
+                            <button
+                              type="button"
+                              className="ll-btn ll-btn-outline ll-btn-sm"
+                              onClick={() => void handleViewVerificationDoc(u.fssai_license_url)}
+                            >
+                              FSSAI Doc ↗
+                            </button>
+                          )}
+                          {u.govt_id_url && (
+                            <button
+                              type="button"
+                              className="ll-btn ll-btn-outline ll-btn-sm"
+                              onClick={() => void handleViewVerificationDoc(u.govt_id_url)}
+                            >
+                              Govt ID ↗
+                            </button>
+                          )}
+                          {u.selfie_url && (
+                            <button
+                              type="button"
+                              className="ll-btn ll-btn-outline ll-btn-sm"
+                              onClick={() => void handleViewVerificationDoc(u.selfie_url)}
+                            >
+                              Selfie ↗
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                      <td>
+                        <div className="ll-btn-row">
+                          <button
+                            type="button"
+                            className="ll-btn ll-btn-primary ll-btn-sm"
+                            onClick={() => void handleKycDecision(u, 'verified')}
+                          >
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            className="ll-btn ll-btn-danger ll-btn-sm"
+                            onClick={() => void handleKycDecision(u, 'rejected')}
+                          >
+                            Reject
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )
         ) : tab === 'hosts' ? (
           hosts.length === 0 ? (
             <div className="ll-empty">No host accounts registered yet.</div>

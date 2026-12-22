@@ -767,3 +767,205 @@
     height: 210px;
   }
 }
+
+/* Dish Photos Gallery & Uploader */
+.ll-dish-media {
+  position: relative;
+  width: 100%;
+  height: 190px;
+  border-radius: 12px;
+  overflow: hidden;
+  background: #F5F2EB;
+  border: 1px solid rgba(26, 60, 52, 0.08);
+}
+
+.ll-dish-media img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.ll-dish-media-nav {
+  position: absolute;
+  bottom: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 5px;
+  background: rgba(26, 60, 52, 0.72);
+  padding: 4px 8px;
+  border-radius: 999px;
+}
+
+.ll-dish-media-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: none;
+  padding: 0;
+  background: rgba(251, 249, 245, 0.45);
+  cursor: pointer;
+}
+
+.ll-dish-media-dot.active {
+  background: #FCD34D;
+  transform: scale(1.15);
+}
+
+.ll-dish-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.ll-diet-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.ll-diet-dot.veg {
+  background: #15803D;
+}
+
+.ll-diet-dot.non_veg {
+  background: #B91C1C;
+}
+
+.ll-thumb-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.ll-thumb-item {
+  position: relative;
+  aspect-ratio: 1 / 1;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid #D5DCD8;
+  background: #F5F2EB;
+}
+
+.ll-thumb-item img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.ll-thumb-remove {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: none;
+  background: rgba(153, 27, 27, 0.9);
+  color: #FFFFFF;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+}
+
+.ll-upload-box {
+  border: 1.5px dashed #C6D1CC;
+  background: #FBF9F5;
+  border-radius: 12px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Host Inbox Threads */
+.ll-thread-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ll-thread-card {
+  background: #FFFFFF;
+  border: 1px solid rgba(26, 60, 52, 0.1);
+  border-radius: 14px;
+  padding: 16px 18px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  box-shadow: 0 6px 18px rgba(26, 60, 52, 0.05);
+}
+
+.ll-thread-preview {
+  font-size: 13px;
+  color: #5C6F68;
+  margin: 4px 0 0;
+}
+
+/* ChatModal specific */
+.ll-chat-modal-card {
+  width: 100%;
+  max-width: 520px;
+  background: #FFFFFF;
+  border-radius: 20px;
+  overflow: hidden;
+  box-shadow: 0 24px 64px rgba(26, 60, 52, 0.28);
+  border: 1px solid rgba(26, 60, 52, 0.12);
+}
+
+.ll-chat-modal-card .ll-chat-shell {
+  margin-top: 0;
+  border: none;
+  border-radius: 0;
+}
+
+.ll-chat-modal-card .ll-chat-messages {
+  height: 340px;
+}
+
+.ll-chat-warning {
+  background: #FEF3C7;
+  color: #92400E;
+  border-top: 1px solid #FDE68A;
+  padding: 8px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+/* KYC Verification Card */
+.ll-kyc-card {
+  background: #FFFFFF;
+  border: 1px solid rgba(26, 60, 52, 0.12);
+  border-radius: 18px;
+  padding: 22px;
+  box-shadow: 0 10px 28px rgba(26, 60, 52, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.ll-kyc-file-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  background: #FBF9F5;
+  border: 1px solid #E2E8E4;
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 12.5px;
+  color: #1A3C34;
+}

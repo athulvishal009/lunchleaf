@@ -3,6 +3,10 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AuthGuard } from '@/components/AuthGuard';
 import { BookingChat, useBookingUnreadCounts } from '@/components/BookingChat';
+import { ChatModal } from '@/components/ChatModal';
+import { DishPhotoGallery } from '@/components/DishPhotoGallery';
+import { VerificationUploadCard } from '@/components/VerificationUploadCard';
+import { checkMessageForContactInfo } from '@/lib/contactFilter';
 import {
   supabase,
   formatINR,
@@ -10,29 +14,61 @@ import {
   type ApprovalStatus,
   type Booking,
   type BookingStatus,
+  type ChatMessage,
+  type DishCategory,
+  type DietType,
   type Listing,
   type Profile,
 } from '@/lib/supabase';
 import { useI18n } from '@/lib/i18n';
 import '@/lib/portal.css';
 
+const CATEGORIES: DishCategory[] = ['Breakfast', 'Lunch', 'Dinner', 'Snacks'];
+const DISH_BUCKET = 'dish-photos';
+
+interface InboxThread {
+  key: string;
+  guestId: string;
+  guestName: string;
+  dishId: string | null;
+  dishTitle: string | null;
+  bookingId: string | null;
+  lastMessage: string;
+  lastAt: string;
+  unreadCount: number;
+}
+
+interface PendingPhoto {
+  id: string;
+  file: File;
+  previewUrl: string;
+}
+
+function sanitizeFileName(name: string): string {
+  return name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
+}
+
 function getApprovalBadge(status: ApprovalStatus): string {
-  if (status === 'verified') return 'll-badge ll-badge-green';
+  if (status === 'verified' || status === 'approved') return 'll-badge ll-badge-green';
   if (status === 'suspended') return 'll-badge ll-badge-red';
   return 'll-badge ll-badge-amber';
 }
 
 function getBookingBadge(status: BookingStatus): string {
-  if (status === 'confirmed' || status === 'completed') return 'll-badge ll-badge-green';
+  if (status === 'confirmed' || status === 'completed' || status === 'accepted' || status === 'paid') {
+    return 'll-badge ll-badge-green';
+  }
   if (status === 'cancelled') return 'll-badge ll-badge-red';
   return 'll-badge ll-badge-amber';
 }
 
-function HostDashboardContent({ profile }: { profile: Profile }) {
+function HostDashboardContent({ profile: initialProfile }: { profile: Profile }) {
   const { t } = useI18n();
-  const [tab, setTab] = useState<'bookings' | 'listings'>('bookings');
+  const [profile, setProfile] = useState<Profile>(initialProfile);
+  const [tab, setTab] = useState<'bookings' | 'listings' | 'inbox' | 'kyc'>('bookings');
   const [listings, setListings] = useState<Listing[]>([]);
   const [bookings, setBookings] = useState<Booking[]>([]);
+  const [threads, setThreads] = useState<InboxThread[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
@@ -41,20 +77,93 @@ function HostDashboardContent({ profile }: { profile: Profile }) {
   const [editingListingId, setEditingListingId] = useState<string | null>(null);
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
+  const [category, setCategory] = useState<DishCategory>('Lunch');
+  const [dietType, setDietType] = useState<DietType>('veg');
+  const [servingWindow, setServingWindow] = useState('12:00 PM - 2:30 PM');
   const [priceInr, setPriceInr] = useState('120');
   const [availableSlots, setAvailableSlots] = useState('10');
-  const [address, setAddress] = useState('');
-  const [mapsUrl, setMapsUrl] = useState('');
+  const [areaName, setAreaName] = useState('');
+  const [fullAddress, setFullAddress] = useState('');
+  const [landmark, setLandmark] = useState('');
+  const [googleMapsLink, setGoogleMapsLink] = useState('');
+  const [existingImageUrls, setExistingImageUrls] = useState<string[]>([]);
+  const [pendingPhotos, setPendingPhotos] = useState<PendingPhoto[]>([]);
   const [savingListing, setSavingListing] = useState(false);
 
   // Chat state
   const [openChatBookingId, setOpenChatBookingId] = useState<string | null>(null);
+  const [activeModalThread, setActiveModalThread] = useState<InboxThread | null>(null);
+
+  useEffect(() => {
+    setProfile(initialProfile);
+  }, [initialProfile]);
 
   const bookingIds = useMemo(() => bookings.map((b) => b.id), [bookings]);
   const { unreadMap, clearUnread } = useBookingUnreadCounts(
     profile.id,
     bookingIds,
     openChatBookingId
+  );
+
+  const loadInbox = useCallback(
+    async (listingTitleMap: Map<string, string>) => {
+      try {
+        const { data, error: msgError } = await supabase
+          .from('messages')
+          .select('id, booking_id, dish_id, sender_id, receiver_id, content, is_read, created_at')
+          .or(`sender_id.eq.${profile.id},receiver_id.eq.${profile.id}`)
+          .order('created_at', { ascending: false });
+
+        if (msgError || !data) return;
+
+        const rows = data as ChatMessage[];
+        const otherIds = Array.from(
+          new Set(rows.map((m) => (m.sender_id === profile.id ? m.receiver_id : m.sender_id)))
+        );
+
+        const nameMap = new Map<string, string>();
+        if (otherIds.length > 0) {
+          const { data: guestProfiles } = await supabase
+            .from('profiles')
+            .select('id, full_name')
+            .in('id', otherIds);
+          (guestProfiles || []).forEach((g) =>
+            nameMap.set(g.id, g.full_name?.trim() || 'Guest')
+          );
+        }
+
+        const grouped = new Map<string, InboxThread>();
+        for (const msg of rows) {
+          const guestId = msg.sender_id === profile.id ? msg.receiver_id : msg.sender_id;
+          const scope = msg.booking_id
+            ? `bk:${msg.booking_id}`
+            : msg.dish_id
+            ? `dish:${msg.dish_id}`
+            : 'gen';
+          const key = `${guestId}|${scope}`;
+
+          const existing = grouped.get(key);
+          const isUnread = msg.receiver_id === profile.id && msg.is_read === false;
+          if (!existing) {
+            grouped.set(key, {
+              key,
+              guestId,
+              guestName: nameMap.get(guestId) || 'Guest',
+              dishId: msg.dish_id || null,
+              dishTitle: msg.dish_id ? listingTitleMap.get(msg.dish_id) || 'Dish Inquiry' : null,
+              bookingId: msg.booking_id || null,
+              lastMessage: msg.content,
+              lastAt: msg.created_at,
+              unreadCount: isUnread ? 1 : 0,
+            });
+          } else if (isUnread) {
+            existing.unreadCount += 1;
+          }
+        }
+        setThreads(Array.from(grouped.values()));
+      } catch {}
+    },
+    [profile.id]
   );
 
   const loadData = useCallback(async () => {
@@ -64,12 +173,12 @@ function HostDashboardContent({ profile }: { profile: Profile }) {
       const [listingsRes, bookingsRes] = await Promise.all([
         supabase
           .from('listings')
-          .select('id, host_id, title, description, price_inr, available_slots, is_active, address, maps_url, created_at')
+          .select('*')
           .eq('host_id', profile.id)
           .order('created_at', { ascending: false }),
         supabase
           .from('bookings')
-          .select('id, guest_id, host_id, listing_id, booking_date, slot_time, quantity, subtotal_amount, gst_amount, total_amount, payment_method, payment_status, booking_status, notes, created_at')
+          .select('*')
           .eq('host_id', profile.id)
           .order('created_at', { ascending: false }),
       ]);
@@ -85,15 +194,15 @@ function HostDashboardContent({ profile }: { profile: Profile }) {
 
       const rawBookings = (bookingsRes.data || []) as Booking[];
       const guestIds = Array.from(new Set(rawBookings.map((b) => b.guest_id)));
-      const guestMap = new Map<string, { name: string; email: string }>();
+      const guestMap = new Map<string, string>();
 
       if (guestIds.length > 0) {
         const { data: guestProfiles } = await supabase
           .from('profiles')
-          .select('id, full_name, email')
+          .select('id, full_name')
           .in('id', guestIds);
         (guestProfiles || []).forEach((g) =>
-          guestMap.set(g.id, { name: g.full_name || g.email || 'Guest', email: g.email || '' })
+          guestMap.set(g.id, g.full_name?.trim() || 'Guest')
         );
       }
 
@@ -101,40 +210,112 @@ function HostDashboardContent({ profile }: { profile: Profile }) {
         rawBookings.map((b) => ({
           ...b,
           listing_title: titleMap.get(b.listing_id) || 'Homemade Meal',
-          guest_name: guestMap.get(b.guest_id)?.name || 'Guest',
-          guest_email: guestMap.get(b.guest_id)?.email || '',
+          guest_name: guestMap.get(b.guest_id) || 'Guest',
         }))
       );
+
+      await loadInbox(titleMap);
     } catch (err) {
       setError(formatSupabaseError(err, 'Could not load host dashboard.'));
     } finally {
       setLoading(false);
     }
-  }, [profile.id]);
+  }, [profile.id, loadInbox]);
 
   useEffect(() => {
     void loadData();
   }, [loadData]);
 
+  // Clean up object URLs on unmount
+  useEffect(() => {
+    return () => {
+      pendingPhotos.forEach((p) => URL.revokeObjectURL(p.previewUrl));
+    };
+  }, [pendingPhotos]);
+
   const resetForm = () => {
+    pendingPhotos.forEach((p) => URL.revokeObjectURL(p.previewUrl));
     setEditingListingId(null);
     setTitle('');
     setDescription('');
+    setCategory('Lunch');
+    setDietType('veg');
+    setServingWindow('12:00 PM - 2:30 PM');
     setPriceInr('120');
     setAvailableSlots('10');
-    setAddress('');
-    setMapsUrl('');
+    setAreaName('');
+    setFullAddress('');
+    setLandmark('');
+    setGoogleMapsLink('');
+    setExistingImageUrls([]);
+    setPendingPhotos([]);
   };
 
   const handleEditClick = (item: Listing) => {
+    pendingPhotos.forEach((p) => URL.revokeObjectURL(p.previewUrl));
     setEditingListingId(item.id);
     setTitle(item.title);
     setDescription(item.description || '');
+    setCategory((item.category as DishCategory) || 'Lunch');
+    setDietType((item.diet_type as DietType) || 'veg');
+    setServingWindow(item.serving_window || '12:00 PM - 2:30 PM');
     setPriceInr(String(item.price_inr));
     setAvailableSlots(String(item.available_slots));
-    setAddress(item.address || '');
-    setMapsUrl(item.maps_url || '');
+    setAreaName(item.area_name || '');
+    setFullAddress(item.full_address || item.address || '');
+    setLandmark(item.landmark || '');
+    setGoogleMapsLink(item.google_maps_link || item.maps_url || '');
+    setExistingImageUrls(Array.isArray(item.image_urls) ? item.image_urls : []);
+    setPendingPhotos([]);
     setTab('listings');
+  };
+
+  const handlePhotoSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    if (files.length === 0) return;
+
+    const added: PendingPhoto[] = files
+      .filter((f) => f.type.startsWith('image/'))
+      .map((file) => ({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        file,
+        previewUrl: URL.createObjectURL(file),
+      }));
+
+    setPendingPhotos((prev) => [...prev, ...added]);
+    e.target.value = '';
+  };
+
+  const removeExistingPhoto = (url: string) => {
+    setExistingImageUrls((prev) => prev.filter((u) => u !== url));
+  };
+
+  const removePendingPhoto = (id: string) => {
+    setPendingPhotos((prev) => {
+      const target = prev.find((p) => p.id === id);
+      if (target) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((p) => p.id !== id);
+    });
+  };
+
+  const uploadDishPhotos = async (): Promise<string[]> => {
+    const uploaded: string[] = [];
+    for (const item of pendingPhotos) {
+      const path = `${profile.id}/${Date.now()}-${sanitizeFileName(item.file.name)}`;
+      const { error: uploadError } = await supabase.storage
+        .from(DISH_BUCKET)
+        .upload(path, item.file, { upsert: false });
+
+      if (uploadError) {
+        throw new Error(`Failed to upload "${item.file.name}": ${uploadError.message}`);
+      }
+
+      const { data: pubData } = supabase.storage.from(DISH_BUCKET).getPublicUrl(path);
+      if (pubData?.publicUrl) {
+        uploaded.push(pubData.publicUrl);
+      }
+    }
+    return uploaded;
   };
 
   const handleSaveListing = async (e: React.FormEvent) => {
@@ -145,14 +326,28 @@ function HostDashboardContent({ profile }: { profile: Profile }) {
     setSuccess('');
 
     try {
+      const newUrls = pendingPhotos.length > 0 ? await uploadDishPhotos() : [];
+      const mergedImageUrls = [...existingImageUrls, ...newUrls];
+
+      const resolvedAddress = fullAddress.trim();
+      const resolvedMaps = googleMapsLink.trim();
+
       const payload = {
         host_id: profile.id,
         title: title.trim(),
         description: description.trim(),
+        category,
+        diet_type: dietType,
+        serving_window: servingWindow.trim() || '12:00 PM - 2:30 PM',
         price_inr: Math.max(0, Number(priceInr) || 0),
         available_slots: Math.max(0, Math.floor(Number(availableSlots) || 0)),
-        address: address.trim(),
-        maps_url: mapsUrl.trim(),
+        area_name: areaName.trim(),
+        full_address: resolvedAddress,
+        address: resolvedAddress,
+        landmark: landmark.trim(),
+        google_maps_link: resolvedMaps,
+        maps_url: resolvedMaps,
+        image_urls: mergedImageUrls,
       };
 
       if (editingListingId) {
@@ -162,7 +357,7 @@ function HostDashboardContent({ profile }: { profile: Profile }) {
           .eq('id', editingListingId)
           .eq('host_id', profile.id);
         if (updateError) throw updateError;
-        setSuccess('Listing updated successfully.');
+        setSuccess('Dish updated successfully with photos & privacy settings.');
       } else {
         const { error: insertError } = await supabase
           .from('listings')
@@ -174,7 +369,7 @@ function HostDashboardContent({ profile }: { profile: Profile }) {
       resetForm();
       await loadData();
     } catch (err) {
-      setError(formatSupabaseError(err, 'Could not save listing.'));
+      setError(formatSupabaseError(err, 'Could not save dish listing.'));
     } finally {
       setSavingListing(false);
     }
@@ -223,6 +418,7 @@ function HostDashboardContent({ profile }: { profile: Profile }) {
     .filter((b) => b.booking_status === 'completed')
     .reduce((acc, b) => acc + Number(b.subtotal_amount || 0), 0);
   const payoutEstimate = Number((completedRevenue * 0.9).toFixed(2));
+  const totalInboxUnread = threads.reduce((acc, th) => acc + th.unreadCount, 0);
 
   return (
     <div className="ll-portal-page">
@@ -237,8 +433,8 @@ function HostDashboardContent({ profile }: { profile: Profile }) {
             <span className={getApprovalBadge(profile.approval_status)}>
               {profile.approval_status.replace('_', ' ')}
             </span>
-            {profile.id_verified && (
-              <span className="ll-badge ll-badge-green">ID Verified</span>
+            {(profile.id_verified || profile.verification_status === 'verified') && (
+              <span className="ll-badge ll-badge-green">KYC Verified</span>
             )}
             <button type="button" className="ll-btn ll-btn-outline-light ll-btn-sm" onClick={() => void loadData()}>
               ↻ {t('refresh')}
@@ -248,7 +444,7 @@ function HostDashboardContent({ profile }: { profile: Profile }) {
 
         {profile.approval_status === 'pending_approval' && (
           <div className="ll-alert ll-alert-info">
-            Your host profile is awaiting Admin verification. You can prepare your menu listings now — they will appear to guests as soon as an admin approves your account.
+            Your host profile is awaiting Admin approval. You can prepare your dishes, photos, and optional KYC documents now — they will appear to guests once approved.
           </div>
         )}
         {profile.approval_status === 'suspended' && (
@@ -279,9 +475,9 @@ function HostDashboardContent({ profile }: { profile: Profile }) {
             <div className="ll-kpi-sub">After 10% platform fee</div>
           </div>
           <div className="ll-kpi-card">
-            <div className="ll-kpi-label">{t('activeListings')}</div>
-            <div className="ll-kpi-value">{listings.filter((l) => l.is_active).length}</div>
-            <div className="ll-kpi-sub">{listings.length} total dishes</div>
+            <div className="ll-kpi-label">Messages / Inbox</div>
+            <div className="ll-kpi-value">{threads.length}</div>
+            <div className="ll-kpi-sub">{totalInboxUnread} unread inquiry messages</div>
           </div>
         </div>
 
@@ -302,6 +498,25 @@ function HostDashboardContent({ profile }: { profile: Profile }) {
             onClick={() => setTab('listings')}
           >
             {t('myListings')} ({listings.length})
+          </button>
+          <button
+            type="button"
+            className={`ll-portal-tab ${tab === 'inbox' ? 'active' : ''}`}
+            onClick={() => setTab('inbox')}
+          >
+            Messages / Inbox ({threads.length})
+            {totalInboxUnread > 0 && (
+              <span className="ll-badge-unread" style={{ marginLeft: 6 }}>
+                {totalInboxUnread}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            className={`ll-portal-tab ${tab === 'kyc' ? 'active' : ''}`}
+            onClick={() => setTab('kyc')}
+          >
+            Verification (KYC)
           </button>
         </div>
 
@@ -324,7 +539,6 @@ function HostDashboardContent({ profile }: { profile: Profile }) {
                           {b.guest_name} — {b.listing_title} × {b.quantity}
                         </h3>
                         <p className="ll-surface-meta">
-                          {b.guest_email ? `${b.guest_email} • ` : ''}
                           {b.booking_date ? `${b.booking_date} • ` : ''}
                           {b.slot_time}
                         </p>
@@ -365,7 +579,9 @@ function HostDashboardContent({ profile }: { profile: Profile }) {
                             </button>
                           </>
                         )}
-                        {b.booking_status === 'confirmed' && (
+                        {(b.booking_status === 'confirmed' ||
+                          b.booking_status === 'accepted' ||
+                          b.booking_status === 'paid') && (
                           <button
                             type="button"
                             className="ll-btn ll-btn-amber ll-btn-sm"
@@ -412,13 +628,13 @@ function HostDashboardContent({ profile }: { profile: Profile }) {
               })}
             </div>
           )
-        ) : (
+        ) : tab === 'listings' ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 22 }}>
-            {/* Create / Edit Listing Form */}
+            {/* Enhanced Add / Edit Dish Form */}
             <form onSubmit={handleSaveListing} className="ll-surface">
               <div className="ll-surface-header">
                 <h3 className="ll-surface-title">
-                  {editingListingId ? t('editListing') : t('createListing')}
+                  {editingListingId ? 'Edit Dish' : 'Add New Dish'}
                 </h3>
                 {editingListingId && (
                   <button type="button" className="ll-btn ll-btn-outline ll-btn-sm" onClick={resetForm}>
@@ -429,7 +645,7 @@ function HostDashboardContent({ profile }: { profile: Profile }) {
 
               <div className="ll-form-grid">
                 <div className="ll-field">
-                  <label htmlFor="hl-title">{t('listingTitle')}</label>
+                  <label htmlFor="hl-title">Dish Name</label>
                   <input
                     id="hl-title"
                     type="text"
@@ -441,7 +657,35 @@ function HostDashboardContent({ profile }: { profile: Profile }) {
                   />
                 </div>
                 <div className="ll-field">
-                  <label htmlFor="hl-price">{t('priceInr')}</label>
+                  <label htmlFor="hl-category">Category / Meal Type</label>
+                  <select
+                    id="hl-category"
+                    className="ll-select"
+                    value={category}
+                    onChange={(e) => setCategory(e.target.value as DishCategory)}
+                  >
+                    {CATEGORIES.map((c) => (
+                      <option key={c} value={c}>{c}</option>
+                    ))}
+                  </select>
+                </div>
+                <div className="ll-field">
+                  <label htmlFor="hl-diet">Veg / Non-Veg</label>
+                  <select
+                    id="hl-diet"
+                    className="ll-select"
+                    value={dietType}
+                    onChange={(e) => setDietType(e.target.value as DietType)}
+                  >
+                    <option value="veg">Veg</option>
+                    <option value="non_veg">Non-Veg</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="ll-form-grid">
+                <div className="ll-field">
+                  <label htmlFor="hl-price">Price per Serving (₹)</label>
                   <input
                     id="hl-price"
                     type="number"
@@ -454,7 +698,7 @@ function HostDashboardContent({ profile }: { profile: Profile }) {
                   />
                 </div>
                 <div className="ll-field">
-                  <label htmlFor="hl-slots">{t('availableSlots')}</label>
+                  <label htmlFor="hl-slots">Available Quantity / Slots</label>
                   <input
                     id="hl-slots"
                     type="number"
@@ -462,6 +706,18 @@ function HostDashboardContent({ profile }: { profile: Profile }) {
                     className="ll-input"
                     value={availableSlots}
                     onChange={(e) => setAvailableSlots(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="ll-field">
+                  <label htmlFor="hl-window">Serving Time Window</label>
+                  <input
+                    id="hl-window"
+                    type="text"
+                    className="ll-input"
+                    placeholder="e.g. 12:00 PM - 2:30 PM"
+                    value={servingWindow}
+                    onChange={(e) => setServingWindow(e.target.value)}
                     required
                   />
                 </div>
@@ -478,28 +734,106 @@ function HostDashboardContent({ profile }: { profile: Profile }) {
                 />
               </div>
 
+              {/* Multiple Dish Photos Upload */}
+              <div className="ll-field">
+                <label htmlFor="hl-photos">Dish Photos (multiple allowed)</label>
+                <div className="ll-upload-box">
+                  <input
+                    id="hl-photos"
+                    type="file"
+                    accept="image/*"
+                    multiple
+                    onChange={handlePhotoSelect}
+                  />
+                  <small style={{ color: '#5C6F68' }}>
+                    Stored in public Supabase Storage bucket <code>dish-photos</code>. Preview or remove photos before saving.
+                  </small>
+                  {(existingImageUrls.length > 0 || pendingPhotos.length > 0) && (
+                    <div className="ll-thumb-grid">
+                      {existingImageUrls.map((url) => (
+                        <div key={url} className="ll-thumb-item">
+                          <img src={url} alt="Uploaded dish" />
+                          <button
+                            type="button"
+                            className="ll-thumb-remove"
+                            onClick={() => removeExistingPhoto(url)}
+                            aria-label="Remove photo"
+                          >
+                            ×
+                          </button>
+                        </div>
+                      ))}
+                      {pendingPhotos.map((photo) => (
+                        <div key={photo.id} className="ll-thumb-item">
+                          <img src={photo.previewUrl} alt="New dish preview" />
+                          <button
+                            type="button"
+                            className="ll-thumb-remove"
+                            onClick={() => removePendingPhoto(photo.id)}
+                            aria-label="Remove photo preview"
+                          >
+                            ×
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Public Area vs Private Post-Confirmation Address */}
+              <div className="ll-privacy-box">
+                <strong>Location Privacy:</strong> Only your general <strong>Area / Locality</strong> is shown publicly before booking confirmation. Your exact street address, landmark, and Google Maps link stay strictly hidden until you confirm a booking.
+              </div>
+
               <div className="ll-form-grid">
                 <div className="ll-field">
-                  <label htmlFor="hl-addr">{t('streetAddress')}</label>
+                  <label htmlFor="hl-area">General Area / Locality (Public)</label>
                   <input
-                    id="hl-addr"
+                    id="hl-area"
                     type="text"
                     className="ll-input"
-                    placeholder="House name, road, landmark, Ernakulam"
-                    value={address}
-                    onChange={(e) => setAddress(e.target.value)}
+                    placeholder="e.g. Kaloor, Kochi or Edappally"
+                    value={areaName}
+                    onChange={(e) => setAreaName(e.target.value)}
                     required
                   />
                 </div>
                 <div className="ll-field">
-                  <label htmlFor="hl-maps">{t('mapsUrl')}</label>
+                  <label htmlFor="hl-landmark">Landmark (Private until confirmed)</label>
+                  <input
+                    id="hl-landmark"
+                    type="text"
+                    className="ll-input"
+                    placeholder="e.g. Near Kaloor Metro Pillar 542"
+                    value={landmark}
+                    onChange={(e) => setLandmark(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="ll-form-grid">
+                <div className="ll-field">
+                  <label htmlFor="hl-addr">Exact Full Address (Private until confirmed)</label>
+                  <input
+                    id="hl-addr"
+                    type="text"
+                    className="ll-input"
+                    placeholder="House name/no., street, Kochi"
+                    value={fullAddress}
+                    onChange={(e) => setFullAddress(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="ll-field">
+                  <label htmlFor="hl-maps">Google Maps Link (Private until confirmed)</label>
                   <input
                     id="hl-maps"
                     type="url"
                     className="ll-input"
                     placeholder="https://maps.google.com/..."
-                    value={mapsUrl}
-                    onChange={(e) => setMapsUrl(e.target.value)}
+                    value={googleMapsLink}
+                    onChange={(e) => setGoogleMapsLink(e.target.value)}
                   />
                 </div>
               </div>
@@ -510,28 +844,45 @@ function HostDashboardContent({ profile }: { profile: Profile }) {
                   className="ll-btn ll-btn-amber"
                   disabled={savingListing || profile.approval_status === 'suspended'}
                 >
-                  {savingListing ? t('loading') : editingListingId ? t('save') : t('createListing')}
+                  {savingListing ? 'Uploading & Saving...' : editingListingId ? t('save') : 'Save Dish Listing'}
                 </button>
               </div>
             </form>
 
-            {/* Host's Listings */}
+            {/* Host's Dish Cards */}
             {listings.length === 0 ? (
               <div className="ll-empty">No menu listings yet. Add your first homemade Kerala meal above!</div>
             ) : (
               <div className="ll-card-grid">
                 {listings.map((item) => (
                   <article key={item.id} className="ll-surface">
+                    <DishPhotoGallery images={item.image_urls} title={item.title} />
+
+                    <div className="ll-dish-tags">
+                      <span className="ll-badge ll-badge-slate">
+                        <span className={`ll-diet-dot ${item.diet_type === 'non_veg' ? 'non_veg' : 'veg'}`} />
+                        {item.diet_type === 'non_veg' ? 'Non-Veg' : 'Veg'}
+                      </span>
+                      <span className="ll-badge ll-badge-amber">{item.category || 'Lunch'}</span>
+                      <span className="ll-badge ll-badge-slate">
+                        {item.serving_window || '12:00 PM - 2:30 PM'}
+                      </span>
+                    </div>
+
                     <div className="ll-surface-header">
                       <div>
                         <h3 className="ll-surface-title">{item.title}</h3>
-                        <p className="ll-surface-meta">{item.available_slots} slots available</p>
+                        <p className="ll-surface-meta">
+                          {item.available_slots} slots • Public area: {item.area_name || 'Not set'}
+                        </p>
                       </div>
                       <span className="ll-price-tag">{formatINR(item.price_inr)}</span>
                     </div>
                     <p className="ll-surface-desc">{item.description}</p>
                     <div className="ll-privacy-box">
-                      <strong>Private Address:</strong> {item.address || 'Not set'}
+                      <strong>Private (after confirmation):</strong>{' '}
+                      {item.full_address || item.address || 'Not set'}
+                      {item.landmark ? ` • Landmark: ${item.landmark}` : ''}
                     </div>
                     <div className="ll-btn-row" style={{ justifyContent: 'space-between', marginTop: 'auto' }}>
                       <span className={`ll-badge ${item.is_active ? 'll-badge-green' : 'll-badge-slate'}`}>
@@ -559,8 +910,71 @@ function HostDashboardContent({ profile }: { profile: Profile }) {
               </div>
             )}
           </div>
+        ) : tab === 'inbox' ? (
+          threads.length === 0 ? (
+            <div className="ll-empty">
+              No guest messages yet. When guests click <strong>Message Host</strong> on your dishes, their inquiries appear here (without sharing phone numbers or emails).
+            </div>
+          ) : (
+            <div className="ll-thread-list">
+              {threads.map((th) => {
+                const check = checkMessageForContactInfo(th.lastMessage);
+                return (
+                  <div key={th.key} className="ll-thread-card">
+                    <div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <strong>{th.guestName}</strong>
+                        {th.dishTitle && (
+                          <span className="ll-badge ll-badge-slate">{th.dishTitle}</span>
+                        )}
+                        {th.unreadCount > 0 && (
+                          <span className="ll-badge-unread">{th.unreadCount} new</span>
+                        )}
+                      </div>
+                      <p className="ll-thread-preview">
+                        {check.hasRestrictedContact ? check.maskedText : th.lastMessage}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      className="ll-btn ll-btn-primary ll-btn-sm"
+                      onClick={() => setActiveModalThread(th)}
+                    >
+                      Reply
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )
+        ) : (
+          <VerificationUploadCard
+            profile={profile}
+            mode="host"
+            onUpdated={(updates) => setProfile((prev) => ({ ...prev, ...updates }))}
+          />
         )}
       </div>
+
+      {activeModalThread && (
+        <ChatModal
+          isOpen={Boolean(activeModalThread)}
+          onClose={() => setActiveModalThread(null)}
+          currentUserId={profile.id}
+          currentUserName={profile.full_name}
+          otherUserId={activeModalThread.guestId}
+          otherUserName={activeModalThread.guestName}
+          otherRoleLabel="Guest"
+          dishId={activeModalThread.dishId}
+          dishTitle={activeModalThread.dishTitle}
+          bookingId={activeModalThread.bookingId}
+          onThreadUpdated={() => {
+            const titleMap = new Map<string, string>();
+            listings.forEach((l) => titleMap.set(l.id, l.title));
+            void loadInbox(titleMap);
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -3,13 +3,18 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AuthGuard } from '@/components/AuthGuard';
 import { BookingChat, useBookingUnreadCounts } from '@/components/BookingChat';
+import { ChatModal } from '@/components/ChatModal';
+import { DishPhotoGallery } from '@/components/DishPhotoGallery';
+import { VerificationUploadCard } from '@/components/VerificationUploadCard';
 import {
   supabase,
   calculateKeralaGst,
   formatINR,
   formatSupabaseError,
+  isBookingLocationUnlocked,
   type Booking,
   type BookingStatus,
+  type DishCategory,
   type Listing,
   type PaymentMethod,
   type Profile,
@@ -26,6 +31,14 @@ const TIME_SLOTS = [
   '8:30 PM - 9:30 PM',
 ];
 
+const CATEGORY_FILTERS: Array<'All' | DishCategory> = [
+  'All',
+  'Breakfast',
+  'Lunch',
+  'Dinner',
+  'Snacks',
+];
+
 function getTodayIso(): string {
   const d = new Date();
   const local = new Date(d.getTime() - d.getTimezoneOffset() * 60000);
@@ -33,14 +46,18 @@ function getTodayIso(): string {
 }
 
 function getStatusBadgeClass(status: BookingStatus): string {
-  if (status === 'confirmed' || status === 'completed') return 'll-badge ll-badge-green';
+  if (isBookingLocationUnlocked(status)) return 'll-badge ll-badge-green';
   if (status === 'cancelled') return 'll-badge ll-badge-red';
   return 'll-badge ll-badge-amber';
 }
 
-function GuestDashboardContent({ profile }: { profile: Profile }) {
+function GuestDashboardContent({ profile: initialProfile }: { profile: Profile }) {
   const { t } = useI18n();
-  const [tab, setTab] = useState<'menus' | 'bookings'>('menus');
+  const [profile, setProfile] = useState<Profile>(initialProfile);
+  const [tab, setTab] = useState<'menus' | 'bookings' | 'kyc'>('menus');
+  const [categoryFilter, setCategoryFilter] = useState<'All' | DishCategory>('All');
+  const [dietFilter, setDietFilter] = useState<'all' | 'veg' | 'non_veg'>('all');
+
   const [listings, setListings] = useState<Listing[]>([]);
   const [bookings, setBookings] = useState<Booking[]>([]);
   const [loading, setLoading] = useState(true);
@@ -59,6 +76,11 @@ function GuestDashboardContent({ profile }: { profile: Profile }) {
 
   // Chat state
   const [openChatBookingId, setOpenChatBookingId] = useState<string | null>(null);
+  const [inquiryDish, setInquiryDish] = useState<Listing | null>(null);
+
+  useEffect(() => {
+    setProfile(initialProfile);
+  }, [initialProfile]);
 
   const bookingIds = useMemo(() => bookings.map((b) => b.id), [bookings]);
   const { unreadMap, clearUnread } = useBookingUnreadCounts(
@@ -71,17 +93,17 @@ function GuestDashboardContent({ profile }: { profile: Profile }) {
     setLoading(true);
     setError('');
     try {
-      // 1. Load active, admin-approved listings WITHOUT exposing address/maps_url
+      // 1. Load active, admin-approved listings strictly via public_listings (NO private address/maps columns)
       let loadedListings: Listing[] = [];
       const viewRes = await supabase
         .from('public_listings')
-        .select('id, host_id, title, description, price_inr, available_slots, is_active, created_at, host_name, host_approval_status, host_id_verified')
+        .select('*')
         .order('created_at', { ascending: false });
 
       if (!viewRes.error && viewRes.data) {
         loadedListings = viewRes.data as Listing[];
       } else {
-        // Fallback if view isn't created yet: select strictly non-private columns
+        // Safe fallback: select ONLY non-private public columns
         const tableRes = await supabase
           .from('listings')
           .select('id, host_id, title, description, price_inr, available_slots, is_active, created_at')
@@ -104,7 +126,7 @@ function GuestDashboardContent({ profile }: { profile: Profile }) {
         loadedListings = raw
           .filter((l) => {
             const hp = hostMap.get(l.host_id);
-            return !hp || hp.approval_status === 'verified';
+            return !hp || hp.approval_status === 'verified' || hp.approval_status === 'approved';
           })
           .map((l) => ({
             ...l,
@@ -126,49 +148,60 @@ function GuestDashboardContent({ profile }: { profile: Profile }) {
       }
 
       const rawBookings = (bookingsRes.data || []) as Booking[];
-      const listingTitleMap = new Map<string, string>();
-      loadedListings.forEach((l) => listingTitleMap.set(l.id, l.title));
+      const listingMap = new Map<string, Listing>();
+      loadedListings.forEach((l) => listingMap.set(l.id, l));
 
-      // Fetch any titles for inactive listings in past bookings
       const missingListingIds = Array.from(
-        new Set(rawBookings.map((b) => b.listing_id).filter((id) => !listingTitleMap.has(id)))
+        new Set(rawBookings.map((b) => b.listing_id).filter((id) => !listingMap.has(id)))
       );
       if (missingListingIds.length > 0) {
         const { data: extraListings } = await supabase
-          .from('listings')
-          .select('id, title')
+          .from('public_listings')
+          .select('id, title, area_name')
           .in('id', missingListingIds);
-        (extraListings || []).forEach((l) => listingTitleMap.set(l.id, l.title));
+        (extraListings || []).forEach((l) => listingMap.set(l.id, l as Listing));
       }
 
-      // Fetch host names for bookings
+      // Fetch host display names (never exposing email or phone)
       const bookingHostIds = Array.from(new Set(rawBookings.map((b) => b.host_id)));
       const hostNameMap = new Map<string, string>();
       if (bookingHostIds.length > 0) {
         const { data: hostProfiles } = await supabase
           .from('profiles')
-          .select('id, full_name, email')
+          .select('id, full_name')
           .in('id', bookingHostIds);
-        (hostProfiles || []).forEach((h) => hostNameMap.set(h.id, h.full_name || h.email || 'Host'));
+        (hostProfiles || []).forEach((h) =>
+          hostNameMap.set(h.id, h.full_name?.trim() || 'Lunch Leaf Host')
+        );
       }
 
-      // Post-confirmation privacy: fetch address & maps URL ONLY for confirmed/completed bookings
+      // Post-confirmation privacy: fetch exact full_address, landmark, google_maps_link ONLY when unlocked
       const enriched: Booking[] = await Promise.all(
         rawBookings.map(async (b) => {
+          const listing = listingMap.get(b.listing_id);
           let revealed_address = '';
+          let revealed_landmark = '';
           let revealed_maps_url = '';
-          if (b.booking_status === 'confirmed' || b.booking_status === 'completed') {
+          let listing_area_name = listing?.area_name || '';
+
+          if (isBookingLocationUnlocked(b.booking_status)) {
             const locRes = await supabase.rpc('get_booking_location', { p_booking_id: b.id });
             if (!locRes.error && Array.isArray(locRes.data) && locRes.data[0]) {
-              revealed_address = locRes.data[0].address || '';
-              revealed_maps_url = locRes.data[0].maps_url || '';
+              const loc = locRes.data[0];
+              listing_area_name = loc.area_name || listing_area_name;
+              revealed_address = loc.full_address || loc.address || '';
+              revealed_landmark = loc.landmark || '';
+              revealed_maps_url = loc.google_maps_link || loc.maps_url || '';
             }
           }
+
           return {
             ...b,
-            listing_title: listingTitleMap.get(b.listing_id) || 'Homemade Kerala Meal',
+            listing_title: listing?.title || 'Homemade Kerala Meal',
+            listing_area_name,
             host_name: hostNameMap.get(b.host_id) || 'Lunch Leaf Host',
             revealed_address,
+            revealed_landmark,
             revealed_maps_url,
           };
         })
@@ -185,6 +218,18 @@ function GuestDashboardContent({ profile }: { profile: Profile }) {
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  const filteredListings = useMemo(() => {
+    return listings.filter((item) => {
+      if (categoryFilter !== 'All' && (item.category || 'Lunch') !== categoryFilter) {
+        return false;
+      }
+      if (dietFilter !== 'all' && (item.diet_type || 'veg') !== dietFilter) {
+        return false;
+      }
+      return true;
+    });
+  }, [listings, categoryFilter, dietFilter]);
 
   const checkoutTotals = useMemo(() => {
     if (!selectedListing) return calculateKeralaGst(0);
@@ -234,7 +279,7 @@ function GuestDashboardContent({ profile }: { profile: Profile }) {
       setSuccess(
         `Booking requested for "${selectedListing.title}"! Advance test payment (${formatINR(
           checkoutTotals.advanceAmount
-        )}) recorded via ${paymentMethod.toUpperCase()}. Exact address unlocks once your host confirms.`
+        )}) recorded via ${paymentMethod.toUpperCase()}. Exact address & Google Maps link unlock once your host confirms.`
       );
       setTab('bookings');
       await loadData();
@@ -261,9 +306,7 @@ function GuestDashboardContent({ profile }: { profile: Profile }) {
     }
   };
 
-  const confirmedCount = bookings.filter(
-    (b) => b.booking_status === 'confirmed' || b.booking_status === 'completed'
-  ).length;
+  const confirmedCount = bookings.filter((b) => isBookingLocationUnlocked(b.booking_status)).length;
   const totalSpent = bookings
     .filter((b) => b.booking_status !== 'cancelled')
     .reduce((acc, b) => acc + Number(b.total_amount || 0), 0);
@@ -279,6 +322,9 @@ function GuestDashboardContent({ profile }: { profile: Profile }) {
           </div>
           <div className="ll-portal-hero-actions">
             <span className="ll-badge ll-badge-amber">Hi, {profile.full_name}</span>
+            {(profile.id_verified || profile.verification_status === 'verified') && (
+              <span className="ll-badge ll-badge-green">KYC Verified</span>
+            )}
             <button type="button" className="ll-btn ll-btn-outline-light ll-btn-sm" onClick={() => void loadData()}>
               ↻ {t('refresh')}
             </button>
@@ -321,183 +367,285 @@ function GuestDashboardContent({ profile }: { profile: Profile }) {
           >
             {t('myBookings')} ({bookings.length})
           </button>
+          <button
+            type="button"
+            className={`ll-portal-tab ${tab === 'kyc' ? 'active' : ''}`}
+            onClick={() => setTab('kyc')}
+          >
+            Verification (Optional)
+          </button>
         </div>
 
         {loading ? (
           <div className="ll-empty">{t('loading')}</div>
         ) : tab === 'menus' ? (
-          listings.length === 0 ? (
-            <div className="ll-empty">{t('noListings')}</div>
-          ) : (
-            <div className="ll-card-grid">
-              {listings.map((item) => (
-                <article key={item.id} className="ll-surface">
-                  <div className="ll-surface-header">
-                    <div>
-                      <h3 className="ll-surface-title">{item.title}</h3>
-                      <p className="ll-surface-meta">
-                        By {item.host_name || 'Verified Host'}
-                        {item.host_id_verified ? ' • ID Verified' : ''}
-                      </p>
-                    </div>
-                    <span className="ll-price-tag">{formatINR(item.price_inr)}</span>
-                  </div>
-                  <p className="ll-surface-desc">
-                    {item.description || 'Homemade Kerala meal lovingly prepared and wrapped fresh.'}
-                  </p>
-                  <div className="ll-btn-row" style={{ justifyContent: 'space-between', marginTop: 'auto' }}>
-                    <span className={`ll-badge ${item.available_slots > 0 ? 'll-badge-green' : 'll-badge-red'}`}>
-                      {item.available_slots > 0
-                        ? `${item.available_slots} slots left`
-                        : 'Sold out'}
-                    </span>
-                    <button
-                      type="button"
-                      className="ll-btn ll-btn-amber ll-btn-sm"
-                      disabled={item.available_slots <= 0}
-                      onClick={() => openCheckout(item)}
-                    >
-                      {t('bookNow')} →
-                    </button>
-                  </div>
-                </article>
-              ))}
-            </div>
-          )
-        ) : bookings.length === 0 ? (
-          <div className="ll-empty">{t('noBookings')}</div>
-        ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-            {bookings.map((b) => {
-              const gst = calculateKeralaGst(b.subtotal_amount);
-              const isUnlocked =
-                b.booking_status === 'confirmed' || b.booking_status === 'completed';
-              const isChatOpen = openChatBookingId === b.id;
-              const unread = unreadMap[b.id] || 0;
+            {/* Category & Diet Filters */}
+            <div className="ll-btn-row" style={{ justifyContent: 'space-between' }}>
+              <div className="ll-btn-row">
+                {CATEGORY_FILTERS.map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    className={`ll-btn ll-btn-sm ${categoryFilter === cat ? 'll-btn-primary' : 'll-btn-outline'}`}
+                    onClick={() => setCategoryFilter(cat)}
+                  >
+                    {cat}
+                  </button>
+                ))}
+              </div>
+              <div className="ll-btn-row">
+                {(['all', 'veg', 'non_veg'] as const).map((diet) => (
+                  <button
+                    key={diet}
+                    type="button"
+                    className={`ll-btn ll-btn-sm ${dietFilter === diet ? 'll-btn-amber' : 'll-btn-outline'}`}
+                    onClick={() => setDietFilter(diet)}
+                  >
+                    {diet === 'all' ? 'All Diets' : diet === 'veg' ? 'Veg' : 'Non-Veg'}
+                  </button>
+                ))}
+              </div>
+            </div>
 
-              return (
-                <article key={b.id} className="ll-surface">
-                  <div className="ll-surface-header" style={{ flexWrap: 'wrap' }}>
-                    <div>
-                      <h3 className="ll-surface-title">
-                        {b.listing_title}{' '}
-                        <span style={{ fontWeight: 500, fontSize: 14, color: '#5C6F68' }}>
-                          × {b.quantity}
-                        </span>
-                      </h3>
-                      <p className="ll-surface-meta">
-                        Host: <strong>{b.host_name}</strong> •{' '}
-                        {b.booking_date ? `${b.booking_date} • ` : ''}
-                        {b.slot_time}
-                      </p>
-                    </div>
-                    <div className="ll-btn-row">
-                      <span className={getStatusBadgeClass(b.booking_status)}>
-                        {b.booking_status}
-                      </span>
+            {filteredListings.length === 0 ? (
+              <div className="ll-empty">{t('noListings')}</div>
+            ) : (
+              <div className="ll-card-grid">
+                {filteredListings.map((item) => (
+                  <article key={item.id} className="ll-surface">
+                    <DishPhotoGallery images={item.image_urls} title={item.title} />
+
+                    <div className="ll-dish-tags">
                       <span className="ll-badge ll-badge-slate">
-                        {b.payment_method.toUpperCase()} • {b.payment_status.replace('_', ' ')}
+                        <span className={`ll-diet-dot ${item.diet_type === 'non_veg' ? 'non_veg' : 'veg'}`} />
+                        {item.diet_type === 'non_veg' ? 'Non-Veg' : 'Veg'}
+                      </span>
+                      <span className="ll-badge ll-badge-amber">{item.category || 'Lunch'}</span>
+                      <span className="ll-badge ll-badge-slate">
+                        {item.serving_window || '12:00 PM - 2:30 PM'}
                       </span>
                     </div>
-                  </div>
 
-                  {/* Kerala GST Breakdown */}
-                  <div className="ll-summary-box">
-                    <div className="ll-summary-row">
-                      <span>{t('subtotal')}</span>
-                      <span>{formatINR(b.subtotal_amount)}</span>
+                    <div className="ll-surface-header">
+                      <div>
+                        <h3 className="ll-surface-title">{item.title}</h3>
+                        <p className="ll-surface-meta">
+                          By {item.host_name || 'Verified Host'}
+                          {(item.host_id_verified || item.host_verification_status === 'verified')
+                            ? ' • Verified Kitchen'
+                            : ''}
+                        </p>
+                      </div>
+                      <span className="ll-price-tag">{formatINR(item.price_inr)}</span>
                     </div>
-                    <div className="ll-summary-row">
-                      <span>CGST (2.5%)</span>
-                      <span>{formatINR(gst.cgst)}</span>
-                    </div>
-                    <div className="ll-summary-row">
-                      <span>SGST (2.5%)</span>
-                      <span>{formatINR(gst.sgst)}</span>
-                    </div>
-                    <div className="ll-summary-row total">
-                      <span>{t('totalAmount')}</span>
-                      <span>{formatINR(b.total_amount)}</span>
-                    </div>
-                  </div>
 
-                  {/* Post-Confirmation Privacy Box */}
-                  <div className={`ll-privacy-box ${isUnlocked ? 'unlocked' : ''}`}>
-                    {isUnlocked ? (
-                      <>
-                        <strong>📍 {t('hostAddress')}:</strong>{' '}
-                        {b.revealed_address || 'Address shared by host — message below if needed.'}
-                        {b.revealed_maps_url && (
-                          <div>
-                            <a
-                              href={b.revealed_maps_url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="ll-maps-link"
-                            >
-                              {t('openInMaps')} ↗
-                            </a>
-                          </div>
-                        )}
-                      </>
-                    ) : (
-                      <>🔒 {t('privacyLocked')}</>
-                    )}
-                  </div>
+                    <p className="ll-surface-desc">
+                      {item.description || 'Homemade Kerala meal lovingly prepared and wrapped fresh.'}
+                    </p>
 
-                  <div className="ll-btn-row" style={{ justifyContent: 'space-between' }}>
-                    <div className="ll-btn-row">
-                      <button
-                        type="button"
-                        className="ll-btn ll-btn-primary ll-btn-sm"
-                        onClick={() => {
-                          if (isChatOpen) {
-                            setOpenChatBookingId(null);
-                          } else {
-                            setOpenChatBookingId(b.id);
-                            clearUnread(b.id);
-                          }
-                        }}
-                      >
-                        💬 {t('chatWithHost')}
-                        {unread > 0 && <span className="ll-badge-unread">{unread}</span>}
-                      </button>
+                    {/* General Area Only — Strictly Hide Exact Street Address & Maps Pin Before Confirmation */}
+                    <div className="ll-privacy-box">
+                      📍 <strong>Area:</strong> {item.area_name || 'Kochi'}
+                      <div style={{ fontSize: 11.5, marginTop: 2 }}>
+                        Exact street address & Google Maps link are shared after booking confirmation.
+                      </div>
+                    </div>
 
-                      {b.booking_status === 'pending' && (
+                    <div className="ll-btn-row" style={{ justifyContent: 'space-between', marginTop: 'auto' }}>
+                      <span className={`ll-badge ${item.available_slots > 0 ? 'll-badge-green' : 'll-badge-red'}`}>
+                        {item.available_slots > 0
+                          ? `${item.available_slots} slots left`
+                          : 'Sold out'}
+                      </span>
+                      <div className="ll-btn-row">
                         <button
                           type="button"
-                          className="ll-btn ll-btn-danger ll-btn-sm"
-                          onClick={() => void handleCancelBooking(b.id)}
+                          className="ll-btn ll-btn-outline ll-btn-sm"
+                          onClick={() => setInquiryDish(item)}
                         >
-                          {t('cancel')}
+                          💬 Message Host
                         </button>
+                        <button
+                          type="button"
+                          className="ll-btn ll-btn-amber ll-btn-sm"
+                          disabled={item.available_slots <= 0}
+                          onClick={() => openCheckout(item)}
+                        >
+                          {t('bookNow')} →
+                        </button>
+                      </div>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : tab === 'bookings' ? (
+          bookings.length === 0 ? (
+            <div className="ll-empty">{t('noBookings')}</div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+              {bookings.map((b) => {
+                const gst = calculateKeralaGst(b.subtotal_amount);
+                const isUnlocked = isBookingLocationUnlocked(b.booking_status);
+                const isChatOpen = openChatBookingId === b.id;
+                const unread = unreadMap[b.id] || 0;
+
+                return (
+                  <article key={b.id} className="ll-surface">
+                    <div className="ll-surface-header" style={{ flexWrap: 'wrap' }}>
+                      <div>
+                        <h3 className="ll-surface-title">
+                          {b.listing_title}{' '}
+                          <span style={{ fontWeight: 500, fontSize: 14, color: '#5C6F68' }}>
+                            × {b.quantity}
+                          </span>
+                        </h3>
+                        <p className="ll-surface-meta">
+                          Host: <strong>{b.host_name}</strong> •{' '}
+                          {b.booking_date ? `${b.booking_date} • ` : ''}
+                          {b.slot_time}
+                        </p>
+                      </div>
+                      <div className="ll-btn-row">
+                        <span className={getStatusBadgeClass(b.booking_status)}>
+                          {b.booking_status}
+                        </span>
+                        <span className="ll-badge ll-badge-slate">
+                          {b.payment_method.toUpperCase()} • {b.payment_status.replace('_', ' ')}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Kerala GST Breakdown */}
+                    <div className="ll-summary-box">
+                      <div className="ll-summary-row">
+                        <span>{t('subtotal')}</span>
+                        <span>{formatINR(b.subtotal_amount)}</span>
+                      </div>
+                      <div className="ll-summary-row">
+                        <span>CGST (2.5%)</span>
+                        <span>{formatINR(gst.cgst)}</span>
+                      </div>
+                      <div className="ll-summary-row">
+                        <span>SGST (2.5%)</span>
+                        <span>{formatINR(gst.sgst)}</span>
+                      </div>
+                      <div className="ll-summary-row total">
+                        <span>{t('totalAmount')}</span>
+                        <span>{formatINR(b.total_amount)}</span>
+                      </div>
+                    </div>
+
+                    {/* Post-Confirmation Privacy Box */}
+                    <div className={`ll-privacy-box ${isUnlocked ? 'unlocked' : ''}`}>
+                      {isUnlocked ? (
+                        <>
+                          <div>
+                            <strong>📍 {t('hostAddress')}:</strong>{' '}
+                            {b.revealed_address || 'Address will be shared by host in chat.'}
+                          </div>
+                          {b.revealed_landmark && (
+                            <div style={{ marginTop: 3 }}>
+                              <strong>Landmark:</strong> {b.revealed_landmark}
+                            </div>
+                          )}
+                          {b.revealed_maps_url && (
+                            <div>
+                              <a
+                                href={b.revealed_maps_url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="ll-maps-link"
+                              >
+                                {t('openInMaps')} ↗
+                              </a>
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          🔒 <strong>Area:</strong> {b.listing_area_name || 'Kochi'} — {t('privacyLocked')}
+                        </>
                       )}
                     </div>
-                    <span style={{ fontSize: 11.5, color: '#64746E' }}>
-                      Ref: #{b.id.slice(0, 8).toUpperCase()}
-                    </span>
-                  </div>
 
-                  {isChatOpen && (
-                    <BookingChat
-                      bookingId={b.id}
-                      currentUserId={profile.id}
-                      currentUserName={profile.full_name}
-                      otherUserId={b.host_id}
-                      otherUserName={b.host_name || 'Host'}
-                      otherRoleLabel={t('host')}
-                      onClose={() => setOpenChatBookingId(null)}
-                      onMessagesRead={clearUnread}
-                    />
-                  )}
-                </article>
-              );
-            })}
-          </div>
+                    <div className="ll-btn-row" style={{ justifyContent: 'space-between' }}>
+                      <div className="ll-btn-row">
+                        <button
+                          type="button"
+                          className="ll-btn ll-btn-primary ll-btn-sm"
+                          onClick={() => {
+                            if (isChatOpen) {
+                              setOpenChatBookingId(null);
+                            } else {
+                              setOpenChatBookingId(b.id);
+                              clearUnread(b.id);
+                            }
+                          }}
+                        >
+                          💬 {t('chatWithHost')}
+                          {unread > 0 && <span className="ll-badge-unread">{unread}</span>}
+                        </button>
+
+                        {b.booking_status === 'pending' && (
+                          <button
+                            type="button"
+                            className="ll-btn ll-btn-danger ll-btn-sm"
+                            onClick={() => void handleCancelBooking(b.id)}
+                          >
+                            {t('cancel')}
+                          </button>
+                        )}
+                      </div>
+                      <span style={{ fontSize: 11.5, color: '#64746E' }}>
+                        Ref: #{b.id.slice(0, 8).toUpperCase()}
+                      </span>
+                    </div>
+
+                    {isChatOpen && (
+                      <BookingChat
+                        bookingId={b.id}
+                        currentUserId={profile.id}
+                        currentUserName={profile.full_name}
+                        otherUserId={b.host_id}
+                        otherUserName={b.host_name || 'Host'}
+                        otherRoleLabel={t('host')}
+                        onClose={() => setOpenChatBookingId(null)}
+                        onMessagesRead={clearUnread}
+                      />
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+          )
+        ) : (
+          <VerificationUploadCard
+            profile={profile}
+            mode="guest"
+            onUpdated={(updates) => setProfile((prev) => ({ ...prev, ...updates }))}
+          />
         )}
       </div>
 
-      {/* Advance Checkout Modal (UPI / Card / Net Banking — Mock/Test Ready for Razorpay/Cashfree) */}
+      {/* Message Host Dish Inquiry Modal (No phone/email exposure) */}
+      {inquiryDish && (
+        <ChatModal
+          isOpen={Boolean(inquiryDish)}
+          onClose={() => setInquiryDish(null)}
+          currentUserId={profile.id}
+          currentUserName={profile.full_name}
+          otherUserId={inquiryDish.host_id}
+          otherUserName={inquiryDish.host_name || 'Verified Host'}
+          otherRoleLabel="Host"
+          dishId={inquiryDish.id}
+          dishTitle={inquiryDish.title}
+        />
+      )}
+
+      {/* Advance Checkout Modal */}
       {selectedListing && (
         <div
           className="ll-modal-overlay"
@@ -510,7 +658,7 @@ function GuestDashboardContent({ profile }: { profile: Profile }) {
               <div>
                 <h3>{selectedListing.title}</h3>
                 <div style={{ fontSize: 12, color: '#CFE0D9', marginTop: 2 }}>
-                  {formatINR(selectedListing.price_inr)} per meal • {selectedListing.available_slots} slots open
+                  {formatINR(selectedListing.price_inr)} per meal • {selectedListing.area_name || 'Kochi'}
                 </div>
               </div>
               <button

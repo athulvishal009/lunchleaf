@@ -2,7 +2,16 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
 export type UserRole = 'guest' | 'host' | 'admin';
 export type ApprovalStatus = 'pending_approval' | 'verified' | 'approved' | 'suspended';
-export type BookingStatus = 'pending' | 'confirmed' | 'completed' | 'cancelled';
+export type VerificationStatus = 'unverified' | 'pending' | 'verified' | 'rejected';
+export type DishCategory = 'Breakfast' | 'Lunch' | 'Dinner' | 'Snacks';
+export type DietType = 'veg' | 'non_veg';
+export type BookingStatus =
+  | 'pending'
+  | 'confirmed'
+  | 'accepted'
+  | 'paid'
+  | 'completed'
+  | 'cancelled';
 export type PaymentMethod = 'upi' | 'card' | 'netbanking';
 export type PaymentStatus = 'pending' | 'advance_paid' | 'paid' | 'refunded';
 
@@ -14,6 +23,11 @@ export interface Profile {
   role: UserRole;
   approval_status: ApprovalStatus;
   id_verified: boolean;
+  fssai_license_url?: string | null;
+  fssai_number?: string | null;
+  govt_id_url?: string | null;
+  selfie_url?: string | null;
+  verification_status?: VerificationStatus;
   created_at: string;
 }
 
@@ -25,12 +39,21 @@ export interface Listing {
   price_inr: number;
   available_slots: number;
   is_active: boolean;
+  image_urls?: string[];
+  category?: DishCategory;
+  diet_type?: DietType;
+  serving_window?: string;
+  area_name?: string;
+  full_address?: string;
+  landmark?: string;
+  google_maps_link?: string;
   address?: string;
   maps_url?: string;
   created_at: string;
   host_name?: string;
   host_approval_status?: ApprovalStatus;
   host_id_verified?: boolean;
+  host_verification_status?: VerificationStatus;
 }
 
 export interface Booking {
@@ -50,20 +73,24 @@ export interface Booking {
   notes?: string | null;
   created_at: string;
   listing_title?: string;
+  listing_area_name?: string;
   guest_name?: string;
   guest_email?: string;
   host_name?: string;
   host_email?: string;
   revealed_address?: string;
+  revealed_landmark?: string;
   revealed_maps_url?: string;
 }
 
 export interface ChatMessage {
   id: string;
-  booking_id: string;
+  booking_id?: string | null;
+  dish_id?: string | null;
   sender_id: string;
   receiver_id: string;
   content: string;
+  is_read?: boolean;
   created_at: string;
 }
 
@@ -159,6 +186,16 @@ export function isApprovalSatisfied(
   if (role === 'admin') return true;
   const status = String(approvalStatus ?? '').trim().toLowerCase();
   return status === 'verified' || status === 'approved';
+}
+
+export function isBookingLocationUnlocked(status: unknown): boolean {
+  const normalized = String(status ?? '').trim().toLowerCase();
+  return (
+    normalized === 'confirmed' ||
+    normalized === 'accepted' ||
+    normalized === 'paid' ||
+    normalized === 'completed'
+  );
 }
 
 export function resolveUserRole(

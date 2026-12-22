@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { supabase, formatSupabaseError, type ChatMessage } from '@/lib/supabase';
+import { checkMessageForContactInfo } from '@/lib/contactFilter';
 import { useI18n } from '@/lib/i18n';
 
 interface BookingChatProps {
@@ -246,6 +247,12 @@ export function BookingChat({
     const content = draft.trim();
     if (!content || sending) return;
 
+    const contactCheck = checkMessageForContactInfo(content);
+    if (contactCheck.hasRestrictedContact) {
+      setError(contactCheck.warning || 'Please do not share phone numbers or emails in chat.');
+      return;
+    }
+
     setSending(true);
     setError('');
     try {
@@ -336,6 +343,7 @@ export function BookingChat({
         ) : (
           messages.map((msg) => {
             const isMine = msg.sender_id === currentUserId;
+            const check = checkMessageForContactInfo(msg.content);
             return (
               <div
                 key={msg.id}
@@ -344,7 +352,9 @@ export function BookingChat({
                 <span className="ll-bubble-sender">
                   {isMine ? currentUserName : otherUserName}
                 </span>
-                <div className="ll-bubble">{msg.content}</div>
+                <div className="ll-bubble">
+                  {check.hasRestrictedContact ? check.maskedText : msg.content}
+                </div>
                 <span className="ll-bubble-time">{formatTime(msg.created_at)}</span>
               </div>
             );
