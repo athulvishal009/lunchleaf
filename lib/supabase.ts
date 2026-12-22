@@ -1,0 +1,153 @@
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+
+export type UserRole = 'guest' | 'host' | 'admin';
+export type ApprovalStatus = 'pending_approval' | 'verified' | 'suspended';
+export type BookingStatus = 'pending' | 'confirmed' | 'completed' | 'cancelled';
+export type PaymentMethod = 'upi' | 'card' | 'netbanking';
+export type PaymentStatus = 'pending' | 'advance_paid' | 'paid' | 'refunded';
+
+export interface Profile {
+  id: string;
+  full_name: string;
+  email: string;
+  phone: string | null;
+  role: UserRole;
+  approval_status: ApprovalStatus;
+  id_verified: boolean;
+  created_at: string;
+}
+
+export interface Listing {
+  id: string;
+  host_id: string;
+  title: string;
+  description: string;
+  price_inr: number;
+  available_slots: number;
+  is_active: boolean;
+  address?: string;
+  maps_url?: string;
+  created_at: string;
+  host_name?: string;
+  host_approval_status?: ApprovalStatus;
+  host_id_verified?: boolean;
+}
+
+export interface Booking {
+  id: string;
+  guest_id: string;
+  host_id: string;
+  listing_id: string;
+  booking_date?: string;
+  slot_time: string;
+  quantity: number;
+  subtotal_amount: number;
+  gst_amount: number;
+  total_amount: number;
+  payment_method: PaymentMethod;
+  payment_status: PaymentStatus;
+  booking_status: BookingStatus;
+  notes?: string | null;
+  created_at: string;
+  listing_title?: string;
+  guest_name?: string;
+  guest_email?: string;
+  host_name?: string;
+  host_email?: string;
+  revealed_address?: string;
+  revealed_maps_url?: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  booking_id: string;
+  sender_id: string;
+  receiver_id: string;
+  content: string;
+  created_at: string;
+}
+
+const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
+const supabaseAnonKey =
+  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+  process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+  '';
+
+export const isSupabaseConfigured = Boolean(supabaseUrl && supabaseAnonKey);
+
+const globalForSupabase = globalThis as typeof globalThis & {
+  __lunchLeafSupabase?: SupabaseClient;
+};
+
+/**
+ * Single shared Supabase browser client to prevent multiple GoTrueClient instances.
+ */
+export const supabase: SupabaseClient =
+  globalForSupabase.__lunchLeafSupabase ??
+  createClient(
+    supabaseUrl || 'https://placeholder.supabase.co',
+    supabaseAnonKey || 'placeholder-anon-key',
+    {
+      auth: {
+        persistSession: true,
+        autoRefreshToken: true,
+        detectSessionInUrl: true,
+        storageKey: 'lunchleaf-auth-token',
+      },
+    }
+  );
+
+if (typeof window !== 'undefined') {
+  globalForSupabase.__lunchLeafSupabase = supabase;
+}
+
+/** Kerala restaurant/homemade food GST rate: 5% total (2.5% CGST + 2.5% SGST). */
+export const KERALA_GST_RATE = 0.05;
+export const ADVANCE_PERCENTAGE = 0.3;
+
+export function calculateKeralaGst(subtotal: number) {
+  const safeSubtotal = Math.max(0, Number(subtotal) || 0);
+  const gstAmount = Number((safeSubtotal * KERALA_GST_RATE).toFixed(2));
+  const cgst = Number((gstAmount / 2).toFixed(2));
+  const sgst = Number((gstAmount - cgst).toFixed(2));
+  const totalAmount = Number((safeSubtotal + gstAmount).toFixed(2));
+  const advanceAmount = Math.ceil(totalAmount * ADVANCE_PERCENTAGE);
+  return {
+    subtotal: Number(safeSubtotal.toFixed(2)),
+    gstAmount,
+    cgst,
+    sgst,
+    totalAmount,
+    advanceAmount,
+  };
+}
+
+export function formatINR(amount: number): string {
+  const num = Number(amount) || 0;
+  return `₹${num.toLocaleString('en-IN', {
+    minimumFractionDigits: num % 1 === 0 ? 0 : 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
+export function getRoleDashboardPath(role: UserRole | string): string {
+  if (role === 'host') return '/host-dashboard';
+  if (role === 'admin') return '/admin-portal';
+  return '/guest-dashboard';
+}
+
+export function normalizeRole(value: unknown): UserRole {
+  if (value === 'host' || value === 'admin' || value === 'guest') {
+    return value;
+  }
+  return 'guest';
+}
+
+export function formatSupabaseError(err: unknown, fallback = 'Something went wrong.'): string {
+  if (!err) return fallback;
+  if (typeof err === 'string') return err;
+  if (typeof err === 'object' && 'message' in err && typeof err.message === 'string') {
+    return err.message;
+  }
+  return fallback;
+}

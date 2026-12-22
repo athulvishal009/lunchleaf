@@ -1,20 +1,21 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { createClient } from '@supabase/supabase-js';
-
-const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL!,
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
-);
+import {
+  supabase,
+  getRoleDashboardPath,
+  normalizeRole,
+  type UserRole,
+} from '@/lib/supabase';
+import { useI18n } from '@/lib/i18n';
 
 interface ActiveUser {
-  id?: string;
+  id: string;
   name: string;
   email: string;
-  role: string;
+  role: UserRole;
 }
 
 function buildUserFromMetadata(
@@ -26,16 +27,12 @@ function buildUserFromMetadata(
     typeof metadata?.full_name === 'string' && metadata.full_name.trim()
       ? metadata.full_name.trim()
       : email?.split('@')[0] || 'User';
-  const role =
-    typeof metadata?.role === 'string' && metadata.role.trim()
-      ? metadata.role.trim()
-      : 'guest';
 
   return {
     id,
     name: fullName,
     email: email || '',
-    role,
+    role: normalizeRole(metadata?.role),
   };
 }
 
@@ -44,23 +41,60 @@ export function UserBar() {
   const [checking, setChecking] = useState(true);
   const pathname = usePathname();
   const router = useRouter();
+  const { locale, toggleLocale, t } = useI18n();
 
-  // Supabase login, email confirmation, logout മാറ്റങ്ങൾ തത്സമയം അറിയാൻ
+  const resolveProfile = useCallback(
+    async (
+      userId: string,
+      email: string | undefined,
+      metadata: Record<string, unknown> | undefined
+    ): Promise<ActiveUser> => {
+      const fallback = buildUserFromMetadata(userId, email, metadata);
+      try {
+        const { data } = await supabase
+          .from('profiles')
+          .select('full_name, email, role')
+          .eq('id', userId)
+          .maybeSingle();
+
+        if (data) {
+          return {
+            id: userId,
+            name: data.full_name?.trim() || fallback.name,
+            email: data.email || fallback.email,
+            role: normalizeRole(data.role || fallback.role),
+          };
+        }
+      } catch {}
+      return fallback;
+    },
+    []
+  );
+
+  // Sync live Supabase auth events (login, email verification, logout, token refresh)
   useEffect(() => {
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event, session) => {
       if (session?.user) {
-        const activeUser = buildUserFromMetadata(
+        const optimistic = buildUserFromMetadata(
           session.user.id,
           session.user.email,
           session.user.user_metadata
         );
-        setUser(activeUser);
-        try {
-          localStorage.setItem('ll_user', JSON.stringify(activeUser));
-        } catch {}
+        setUser(optimistic);
         setChecking(false);
+
+        void resolveProfile(
+          session.user.id,
+          session.user.email,
+          session.user.user_metadata
+        ).then((resolved) => {
+          setUser(resolved);
+          try {
+            localStorage.setItem('ll_user', JSON.stringify(resolved));
+          } catch {}
+        });
       } else if (event === 'SIGNED_OUT') {
         try {
           localStorage.removeItem('ll_user');
@@ -73,9 +107,9 @@ export function UserBar() {
     return () => {
       subscription.unsubscribe();
     };
-  }, []);
+  }, [resolveProfile]);
 
-  // പേജ് മാറുമ്പോൾ നിലവിലെ session (അല്ലെങ്കിൽ Admin login) പരിശോധിക്കാൻ
+  // Verify current session on navigation
   useEffect(() => {
     let isActive = true;
 
@@ -88,33 +122,18 @@ export function UserBar() {
         if (!isActive) return;
 
         if (session?.user) {
-          const activeUser = buildUserFromMetadata(
+          const resolved = await resolveProfile(
             session.user.id,
             session.user.email,
             session.user.user_metadata
           );
-          setUser(activeUser);
+          if (!isActive) return;
+          setUser(resolved);
           try {
-            localStorage.setItem('ll_user', JSON.stringify(activeUser));
+            localStorage.setItem('ll_user', JSON.stringify(resolved));
           } catch {}
           return;
         }
-
-        // Admin-ന്റെ localStorage login പരിശോധന
-        try {
-          const stored = localStorage.getItem('ll_user');
-          if (stored) {
-            const parsed = JSON.parse(stored);
-            if (parsed?.role === 'admin' && parsed?.email) {
-              setUser({
-                name: parsed.name || 'Admin',
-                email: parsed.email,
-                role: 'admin',
-              });
-              return;
-            }
-          }
-        } catch {}
 
         setUser(null);
       } catch {
@@ -124,12 +143,12 @@ export function UserBar() {
       }
     };
 
-    loadUser();
+    void loadUser();
 
     return () => {
       isActive = false;
     };
-  }, [pathname]);
+  }, [pathname, resolveProfile]);
 
   const handleSignOut = async () => {
     try {
@@ -143,10 +162,18 @@ export function UserBar() {
     router.refresh();
   };
 
-  // ലോഗിൻ പേജിൽ ഈ ബാർ കാണിക്കേണ്ടതില്ല
-  if (pathname === '/login') {
+  // Hide bar on /login and /reset-password
+  if (pathname === '/login' || pathname === '/reset-password') {
     return null;
   }
+
+  const dashboardHref = user ? getRoleDashboardPath(user.role) : '/login';
+  const dashboardLabel =
+    user?.role === 'host'
+      ? t('hostDashboard')
+      : user?.role === 'admin'
+      ? t('adminPortal')
+      : t('guestDashboard');
 
   return (
     <div className="ll-userbar">
@@ -174,10 +201,10 @@ export function UserBar() {
         .ll-userbar-badge {
           background-color: #D97706;
           color: #FFFFFF;
-          padding: 2px 8px;
+          padding: 2px 9px;
           border-radius: 999px;
           font-size: 11px;
-          font-weight: 600;
+          font-weight: 700;
           text-transform: capitalize;
         }
         .ll-userbar-email {
@@ -187,16 +214,35 @@ export function UserBar() {
         .ll-userbar-actions {
           display: flex;
           align-items: center;
-          gap: 12px;
+          gap: 10px;
+          flex-wrap: wrap;
         }
         .ll-userbar-link {
           color: #FBF9F5;
           text-decoration: none;
           font-weight: 600;
           font-size: 12px;
+          padding: 4px 10px;
+          border-radius: 6px;
+          background-color: rgba(251, 249, 245, 0.12);
+          transition: background-color 0.2s ease;
         }
         .ll-userbar-link:hover {
-          text-decoration: underline;
+          background-color: rgba(251, 249, 245, 0.22);
+        }
+        .ll-userbar-lang {
+          background-color: rgba(251, 249, 245, 0.08);
+          color: #FCD34D;
+          border: 1px solid rgba(252, 211, 77, 0.4);
+          border-radius: 999px;
+          padding: 3px 10px;
+          font-size: 11.5px;
+          font-weight: 700;
+          cursor: pointer;
+          transition: background-color 0.2s ease;
+        }
+        .ll-userbar-lang:hover {
+          background-color: rgba(252, 211, 77, 0.16);
         }
         .ll-userbar-btn {
           background-color: transparent;
@@ -228,48 +274,50 @@ export function UserBar() {
       `}</style>
 
       {checking ? (
-        <span className="ll-userbar-email">Checking account...</span>
+        <span className="ll-userbar-email">{t('checkingAccount')}</span>
       ) : user ? (
-        <>
-          <div className="ll-userbar-info">
-            <span>
-              Hi, <strong>{user.name}</strong>
-            </span>
-            <span className="ll-userbar-badge">{user.role}</span>
-            {user.email && (
-              <span className="ll-userbar-email">({user.email})</span>
-            )}
-          </div>
-          <div className="ll-userbar-actions">
-            {user.role === 'host' && (
-              <Link href="/host-dashboard" className="ll-userbar-link">
-                Host Dashboard
-              </Link>
-            )}
-            {user.role === 'admin' && (
-              <Link href="/admin-portal" className="ll-userbar-link">
-                Admin Portal
-              </Link>
-            )}
+        <div className="ll-userbar-info">
+          <span>
+            {t('hi')} <strong>{user.name}</strong>
+          </span>
+          <span className="ll-userbar-badge">{t(user.role)}</span>
+          {user.email && (
+            <span className="ll-userbar-email">({user.email})</span>
+          )}
+        </div>
+      ) : (
+        <span className="ll-userbar-email">{t('notSignedIn')}</span>
+      )}
+
+      <div className="ll-userbar-actions">
+        <button
+          type="button"
+          onClick={toggleLocale}
+          className="ll-userbar-lang"
+          aria-label="Toggle language"
+        >
+          {locale === 'en' ? 'EN / മലയാളം' : 'മലയാളം / EN'}
+        </button>
+
+        {user ? (
+          <>
+            <Link href={dashboardHref} className="ll-userbar-link">
+              {dashboardLabel}
+            </Link>
             <button
               type="button"
               onClick={handleSignOut}
               className="ll-userbar-btn"
             >
-              Sign Out
+              {t('signOut')}
             </button>
-          </div>
-        </>
-      ) : (
-        <>
-          <span className="ll-userbar-email">Not signed in</span>
-          <div className="ll-userbar-actions">
-            <Link href="/login" className="ll-userbar-signin">
-              Sign In
-            </Link>
-          </div>
-        </>
-      )}
+          </>
+        ) : (
+          <Link href="/login" className="ll-userbar-signin">
+            {t('signIn')}
+          </Link>
+        )}
+      </div>
     </div>
   );
 }

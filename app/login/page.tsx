@@ -3,16 +3,17 @@
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { createClient } from '@supabase/supabase-js';
-
-// Supabase Client Initialize ചെയ്യുന്നു
-const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL!,
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
-);
+import {
+  supabase,
+  getRoleDashboardPath,
+  normalizeRole,
+  isSupabaseConfigured,
+  type UserRole,
+} from '@/lib/supabase';
+import { useI18n } from '@/lib/i18n';
 
 export default function Login() {
-  const [role, setRole] = useState<'guest' | 'host' | 'admin'>('guest');
+  const [role, setRole] = useState<UserRole>('guest');
   const [isSignUp, setIsSignUp] = useState(false);
   const [isForgotPassword, setIsForgotPassword] = useState(false);
   const [isVerificationSent, setIsVerificationSent] = useState(false);
@@ -26,8 +27,9 @@ export default function Login() {
   const [successMsg, setSuccessMsg] = useState('');
 
   const router = useRouter();
+  const { locale, toggleLocale, t } = useI18n();
 
-  // ഇമെയിലിലെ Verification Link ക്ലിക്ക് ചെയ്ത് തിരികെ വരുമ്പോൾ മെസ്സേജ് കാണിക്കാൻ
+  // Handle email verification return messages
   useEffect(() => {
     const queryParams = new URLSearchParams(window.location.search);
     const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
@@ -66,24 +68,48 @@ export default function Login() {
     resetMessages();
   };
 
-  const redirectByRole = (userRole: string) => {
-    if (userRole === 'guest') {
-      router.push('/');
-    } else if (userRole === 'host') {
-      router.push('/host-dashboard');
-    } else if (userRole === 'admin') {
-      router.push('/admin-portal');
-    }
+  const redirectByRole = (userRole: UserRole) => {
+    router.push(getRoleDashboardPath(userRole));
+    router.refresh();
+  };
+
+  const fetchAuthoritativeRole = async (
+    userId: string,
+    fallbackRole: unknown
+  ): Promise<{ role: UserRole; fullName: string }> => {
+    try {
+      const { data } = await supabase
+        .from('profiles')
+        .select('role, full_name')
+        .eq('id', userId)
+        .maybeSingle();
+
+      if (data) {
+        return {
+          role: normalizeRole(data.role || fallbackRole),
+          fullName: data.full_name || '',
+        };
+      }
+    } catch {}
+    return { role: normalizeRole(fallbackRole), fullName: '' };
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     resetMessages();
+
+    if (!isSupabaseConfigured) {
+      setError(
+        'Supabase environment variables are missing. Please configure NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY.'
+      );
+      return;
+    }
+
     setLoading(true);
 
     try {
-      // 1. Forgot password flow (Guest & Host)
-      if (isForgotPassword && role !== 'admin') {
+      // 1. Forgot password flow
+      if (isForgotPassword) {
         if (!email.trim()) {
           setError('Please enter your registered email address.');
           return;
@@ -106,24 +132,8 @@ export default function Login() {
         return;
       }
 
-      // 2. Admin fixed credentials check (Testing only)
-      if (role === 'admin') {
-        if (email === 'admin@lunchleaf.com' && password === 'admin123') {
-          localStorage.setItem(
-            'll_user',
-            JSON.stringify({ role: 'admin', name: 'Admin', email: email.trim() })
-          );
-          router.push('/admin-portal');
-        } else {
-          setError(
-            'Invalid Admin credentials. Please check your email and password.'
-          );
-        }
-        return;
-      }
-
-      // 3. Guest & Host Registration -> Send Email Verification Link
-      if (isSignUp) {
+      // 2. Guest & Host Registration -> Send Email Verification Link
+      if (isSignUp && role !== 'admin') {
         if (!fullName.trim()) {
           setError('Please enter your full name.');
           return;
@@ -146,7 +156,6 @@ export default function Login() {
           return;
         }
 
-        // ഈ ഇമെയിൽ കൊണ്ട് മുമ്പേ അക്കൗണ്ട് ഉണ്ടെങ്കിൽ കാണിക്കാനുള്ള ചെക്ക്
         if (
           data.user &&
           Array.isArray(data.user.identities) &&
@@ -156,8 +165,20 @@ export default function Login() {
           return;
         }
 
-        // Email confirmation ഓഫ് ആണെങ്കിൽ നേരിട്ട് ലോഗിൻ ആകും
+        // If email confirmation is disabled in Supabase, session exists immediately
         if (data.session && data.user) {
+          // Ensure profile row exists if trigger hasn't fired yet
+          await supabase.from('profiles').upsert(
+            {
+              id: data.user.id,
+              full_name: fullName.trim(),
+              email: email.trim(),
+              role,
+              approval_status: role === 'host' ? 'pending_approval' : 'verified',
+            },
+            { onConflict: 'id' }
+          );
+
           localStorage.setItem(
             'll_user',
             JSON.stringify({
@@ -178,7 +199,7 @@ export default function Login() {
         return;
       }
 
-      // 4. Guest & Host Sign In via Supabase
+      // 3. Guest, Host & Admin Sign In via Supabase Auth
       const { data: signInData, error: signInError } =
         await supabase.auth.signInWithPassword({
           email: email.trim(),
@@ -198,20 +219,37 @@ export default function Login() {
       }
 
       if (signInData.user) {
-        const userRole = signInData.user.user_metadata?.role || role;
-        const userName = signInData.user.user_metadata?.full_name || '';
+        const profileInfo = await fetchAuthoritativeRole(
+          signInData.user.id,
+          signInData.user.user_metadata?.role || role
+        );
+
+        // Enforce Admin tab authorization against authoritative profile role
+        if (role === 'admin' && profileInfo.role !== 'admin') {
+          await supabase.auth.signOut();
+          setError(
+            'This account does not have Administrator privileges. Please sign in with your Guest or Host tab.'
+          );
+          return;
+        }
+
+        const userName =
+          profileInfo.fullName ||
+          signInData.user.user_metadata?.full_name ||
+          signInData.user.email?.split('@')[0] ||
+          'User';
 
         localStorage.setItem(
           'll_user',
           JSON.stringify({
             id: signInData.user.id,
-            role: userRole,
+            role: profileInfo.role,
             name: userName,
             email: signInData.user.email,
           })
         );
 
-        redirectByRole(userRole);
+        redirectByRole(profileInfo.role);
       }
     } catch {
       setError('Something went wrong. Please try again.');
@@ -266,10 +304,16 @@ export default function Login() {
           font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
           color: #1A3C34;
         }
-        .ll-back-link {
+        .ll-top-bar {
           width: 100%;
           max-width: 440px;
           margin-bottom: 16px;
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          gap: 12px;
+        }
+        .ll-back-link {
           font-size: 14px;
           font-weight: 600;
           color: #1A3C34;
@@ -279,6 +323,20 @@ export default function Login() {
           gap: 6px;
         }
         .ll-back-link:hover {
+          color: #D97706;
+        }
+        .ll-lang-pill {
+          background: #FFFFFF;
+          color: #1A3C34;
+          border: 1px solid #D5DCD8;
+          border-radius: 999px;
+          padding: 4px 11px;
+          font-size: 11.5px;
+          font-weight: 700;
+          cursor: pointer;
+        }
+        .ll-lang-pill:hover {
+          border-color: #D97706;
           color: #D97706;
         }
         .ll-card {
@@ -501,9 +559,14 @@ export default function Login() {
         }
       `}</style>
 
-      <Link href="/" className="ll-back-link">
-        ← Back to Lunch Leaf
-      </Link>
+      <div className="ll-top-bar">
+        <Link href="/" className="ll-back-link">
+          ← {t('backHome')}
+        </Link>
+        <button type="button" onClick={toggleLocale} className="ll-lang-pill">
+          {locale === 'en' ? 'EN / മലയാളം' : 'മലയാളം / EN'}
+        </button>
+      </div>
 
       <div className="ll-card">
         <div className="ll-header">
@@ -530,7 +593,7 @@ export default function Login() {
               }}
               className={`ll-tab ${role === r ? 'active' : ''}`}
             >
-              {r}
+              {t(r)}
             </button>
           ))}
         </div>
@@ -549,7 +612,7 @@ export default function Login() {
                 }}
                 className={`ll-mode-btn ${!isSignUp ? 'active' : ''}`}
               >
-                Sign In
+                {t('signInTitle')}
               </button>
               <button
                 type="button"
@@ -559,7 +622,7 @@ export default function Login() {
                 }}
                 className={`ll-mode-btn ${isSignUp ? 'active' : ''}`}
               >
-                Register
+                {t('registerTitle')}
               </button>
             </div>
           )}
@@ -567,7 +630,7 @@ export default function Login() {
           {isVerificationSent && role !== 'admin' ? (
             <div className="ll-form">
               <div>
-                <h2 className="ll-role-title">Verify Your Email</h2>
+                <h2 className="ll-role-title">{t('verifyEmailTitle')}</h2>
                 <p className="ll-role-desc">
                   We have sent a confirmation link to <strong>{email}</strong>.
                 </p>
@@ -585,7 +648,7 @@ export default function Login() {
                 className="ll-submit"
                 disabled={loading}
               >
-                {loading ? 'Sending...' : 'Resend Verification Email'}
+                {loading ? t('loading') : t('resendVerification')}
               </button>
 
               <div className="ll-verify-actions">
@@ -609,7 +672,7 @@ export default function Login() {
                   }}
                   className="ll-text-btn"
                 >
-                  Back to Sign In →
+                  {t('backToSignIn')} →
                 </button>
               </div>
             </div>
@@ -618,14 +681,14 @@ export default function Login() {
               <div>
                 <h2 className="ll-role-title">
                   {role === 'admin'
-                    ? 'Admin Portal'
+                    ? t('adminPortal')
                     : isForgotPassword
                     ? `Reset ${role} Password`
                     : `${role} ${isSignUp ? 'Registration' : 'Sign In'}`}
                 </h2>
                 <p className="ll-role-desc">
                   {role === 'admin'
-                    ? 'Creator & Administrator Authorization.'
+                    ? 'Sign in with your Supabase Administrator account.'
                     : isForgotPassword
                     ? `Enter your registered ${role} email and we will send you a reset link.`
                     : isSignUp
@@ -671,7 +734,7 @@ export default function Login() {
                 />
               )}
 
-              {role !== 'admin' && !isSignUp && !isForgotPassword && (
+              {!isSignUp && !isForgotPassword && (
                 <div className="ll-forgot-row">
                   <button
                     type="button"
@@ -681,7 +744,7 @@ export default function Login() {
                     }}
                     className="ll-text-btn"
                   >
-                    Forgot password?
+                    {t('forgotPassword')}
                   </button>
                 </div>
               )}
@@ -692,17 +755,17 @@ export default function Login() {
                 disabled={loading}
               >
                 {loading
-                  ? 'Please wait...'
-                  : role === 'admin'
-                  ? 'Authenticate Creator'
+                  ? t('loading')
                   : isForgotPassword
-                  ? 'Send Reset Link'
+                  ? t('sendResetLink')
+                  : role === 'admin'
+                  ? 'Sign In as Admin'
                   : isSignUp
                   ? 'Create Account & Send Link'
                   : `Sign In as ${role}`}
               </button>
 
-              {isForgotPassword && role !== 'admin' && (
+              {isForgotPassword && (
                 <div className="ll-secondary-action">
                   <button
                     type="button"
@@ -712,7 +775,7 @@ export default function Login() {
                     }}
                     className="ll-text-btn"
                   >
-                    ← Back to Sign In
+                    ← {t('backToSignIn')}
                   </button>
                 </div>
               )}
