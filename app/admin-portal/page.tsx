@@ -31,8 +31,20 @@ function AdminPortalContent({ profile }: { profile: Profile }) {
   const [listings, setListings] = useState<Listing[]>([]);
   const [bookings, setBookings] = useState<Booking[]>([]);
   const [loading, setLoading] = useState(true);
+  const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
+  const [toast, setToast] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+
+  const showToast = useCallback((type: 'success' | 'error', message: string) => {
+    setToast({ type, message });
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
 
   // Admin direct listing form
   const [editingListingId, setEditingListingId] = useState<string | null>(null);
@@ -45,8 +57,8 @@ function AdminPortalContent({ profile }: { profile: Profile }) {
   const [mapsUrl, setMapsUrl] = useState('');
   const [savingListing, setSavingListing] = useState(false);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
+  const loadData = useCallback(async (showSpinner = true) => {
+    if (showSpinner) setLoading(true);
     setError('');
     try {
       const [profilesRes, listingsRes, bookingsRes] = await Promise.all([
@@ -100,68 +112,143 @@ function AdminPortalContent({ profile }: { profile: Profile }) {
         setHostId((prev) => prev || firstHost.id);
       }
     } catch (err) {
-      setError(formatSupabaseError(err, 'Could not load admin portal data.'));
+      const msg = formatSupabaseError(err, 'Could not load admin portal data.');
+      console.error('[LunchLeaf Admin] Failed to load admin portal data:', msg, err);
+      setError(msg);
+      showToast('error', msg);
     } finally {
-      setLoading(false);
+      if (showSpinner) setLoading(false);
     }
-  }, []);
+  }, [showToast]);
 
   useEffect(() => {
-    void loadData();
+    void loadData(true);
   }, [loadData]);
+
+  const applyProfileUpdate = async (
+    targetId: string,
+    updates: Partial<Pick<Profile, 'approval_status' | 'id_verified' | 'verification_status'>>,
+    contextLabel: string
+  ): Promise<Partial<Profile>> => {
+    const { data: updatedRows, error: updateError } = await supabase
+      .from('profiles')
+      .update(updates)
+      .eq('id', targetId)
+      .select('id, role, approval_status, id_verified, verification_status');
+
+    if (updateError) {
+      console.error(`[LunchLeaf Admin] ${contextLabel} failed:`, {
+        targetId,
+        updates,
+        message: updateError.message,
+        code: updateError.code,
+        details: updateError.details,
+        hint: updateError.hint,
+      });
+      const detailParts = [updateError.message];
+      if (updateError.code) detailParts.push(`(code: ${updateError.code})`);
+      if (updateError.hint) detailParts.push(`Hint: ${updateError.hint}`);
+      throw new Error(detailParts.join(' '));
+    }
+
+    if (!updatedRows || updatedRows.length === 0) {
+      console.error(`[LunchLeaf Admin] ${contextLabel} affected 0 rows (likely blocked by RLS policy on public.profiles).`, {
+        targetId,
+        updates,
+      });
+      throw new Error(
+        `Update blocked: 0 rows changed in public.profiles. Please verify the Admin UPDATE RLS policy uses is_admin() (not role = 'admin').`
+      );
+    }
+
+    const updated = updatedRows[0] as Partial<Profile> & { id: string };
+    setProfiles((prev) =>
+      prev.map((p) => (p.id === updated.id ? { ...p, ...updated } : p))
+    );
+    return updated;
+  };
 
   const handleHostApproval = async (targetId: string, approvalStatus: ApprovalStatus, idVerified?: boolean) => {
     setError('');
+    setSuccess('');
+    setUpdatingId(targetId);
     try {
       const updates: { approval_status: ApprovalStatus; id_verified?: boolean } = {
         approval_status: approvalStatus,
       };
       if (typeof idVerified === 'boolean') updates.id_verified = idVerified;
 
-      const { error: updateError } = await supabase
-        .from('profiles')
-        .update(updates)
-        .eq('id', targetId);
-      if (updateError) throw updateError;
-      setSuccess(`Host updated to ${approvalStatus.replace('_', ' ')}.`);
-      await loadData();
+      await applyProfileUpdate(targetId, updates, 'Host approval update');
+      const msg = `Host updated to ${approvalStatus.replace('_', ' ')}.`;
+      setSuccess(msg);
+      showToast('success', msg);
+      await loadData(false);
     } catch (err) {
-      setError(formatSupabaseError(err, 'Could not update host status.'));
+      const msg = formatSupabaseError(err, 'Could not update host status.');
+      setError(msg);
+      showToast('error', msg);
+    } finally {
+      setUpdatingId(null);
     }
   };
 
   const handleToggleIdVerified = async (host: Profile) => {
     setError('');
+    setSuccess('');
+    setUpdatingId(host.id);
     try {
-      const { error: updateError } = await supabase
-        .from('profiles')
-        .update({ id_verified: !host.id_verified })
-        .eq('id', host.id);
-      if (updateError) throw updateError;
-      setSuccess(`ID verification updated for ${host.full_name}.`);
-      await loadData();
+      await applyProfileUpdate(
+        host.id,
+        { id_verified: !host.id_verified },
+        'ID verification toggle'
+      );
+      const msg = `ID verification updated for ${host.full_name}.`;
+      setSuccess(msg);
+      showToast('success', msg);
+      await loadData(false);
     } catch (err) {
-      setError(formatSupabaseError(err, 'Could not update ID verification.'));
+      const msg = formatSupabaseError(err, 'Could not update ID verification.');
+      setError(msg);
+      showToast('error', msg);
+    } finally {
+      setUpdatingId(null);
     }
   };
 
   const handleKycDecision = async (target: Profile, decision: VerificationStatus) => {
     setError('');
     setSuccess('');
+    setUpdatingId(target.id);
     try {
-      const updates: { verification_status: VerificationStatus; id_verified: boolean } = {
+      const updates: Partial<Pick<Profile, 'verification_status' | 'id_verified' | 'approval_status'>> = {
         verification_status: decision,
         id_verified: decision === 'verified',
       };
-      const { error: updateError } = await supabase
-        .from('profiles')
-        .update(updates)
-        .eq('id', target.id);
-      if (updateError) throw updateError;
-      setSuccess(`${target.full_name || target.email} KYC marked as ${decision}.`);
-      await loadData();
+
+      // Keep Host approval status in sync with KYC decisions (without unsuspending suspended hosts)
+      if (target.role === 'host') {
+        if (decision === 'verified') {
+          updates.approval_status = 'verified';
+        } else if (decision === 'rejected' && target.approval_status !== 'suspended') {
+          updates.approval_status = 'pending_approval';
+        }
+      }
+
+      await applyProfileUpdate(target.id, updates, `KYC ${decision} decision`);
+      const label = target.full_name || target.email;
+      const msg =
+        target.role === 'host' && updates.approval_status
+          ? `${label} KYC marked as ${decision} (host status: ${updates.approval_status.replace('_', ' ')}).`
+          : `${label} KYC marked as ${decision}.`;
+      setSuccess(msg);
+      showToast('success', msg);
+      await loadData(false);
     } catch (err) {
-      setError(formatSupabaseError(err, 'Could not update KYC status.'));
+      const msg = formatSupabaseError(err, 'Could not update KYC status.');
+      setError(msg);
+      showToast('error', msg);
+    } finally {
+      setUpdatingId(null);
     }
   };
 
@@ -460,17 +547,24 @@ function AdminPortalContent({ profile }: { profile: Profile }) {
                         <span className="ll-badge ll-badge-slate">{u.role}</span>
                       </td>
                       <td>
-                        <span
-                          className={`ll-badge ${
-                            u.verification_status === 'verified'
-                              ? 'll-badge-green'
-                              : u.verification_status === 'rejected'
-                              ? 'll-badge-red'
-                              : 'll-badge-amber'
-                          }`}
-                        >
-                          {u.verification_status || 'unverified'}
-                        </span>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-start' }}>
+                          <span
+                            className={`ll-badge ${
+                              u.verification_status === 'verified'
+                                ? 'll-badge-green'
+                                : u.verification_status === 'rejected'
+                                ? 'll-badge-red'
+                                : 'll-badge-amber'
+                            }`}
+                          >
+                            {u.verification_status || 'unverified'}
+                          </span>
+                          {u.role === 'host' && (
+                            <small style={{ color: '#64746E' }}>
+                              Host: {u.approval_status.replace('_', ' ')}
+                            </small>
+                          )}
+                        </div>
                       </td>
                       <td>
                         <div className="ll-btn-row">
@@ -513,16 +607,18 @@ function AdminPortalContent({ profile }: { profile: Profile }) {
                           <button
                             type="button"
                             className="ll-btn ll-btn-primary ll-btn-sm"
+                            disabled={updatingId === u.id}
                             onClick={() => void handleKycDecision(u, 'verified')}
                           >
-                            Approve
+                            {updatingId === u.id ? 'Saving...' : 'Approve'}
                           </button>
                           <button
                             type="button"
                             className="ll-btn ll-btn-danger ll-btn-sm"
+                            disabled={updatingId === u.id}
                             onClick={() => void handleKycDecision(u, 'rejected')}
                           >
-                            Reject
+                            {updatingId === u.id ? 'Saving...' : 'Reject'}
                           </button>
                         </div>
                       </td>
@@ -566,22 +662,31 @@ function AdminPortalContent({ profile }: { profile: Profile }) {
                         </span>
                       </td>
                       <td>
-                        <span className={`ll-badge ${h.id_verified ? 'll-badge-green' : 'll-badge-slate'}`}>
-                          {h.id_verified ? 'Verified' : 'Pending'}
-                        </span>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-start' }}>
+                          <span className={`ll-badge ${h.id_verified ? 'll-badge-green' : 'll-badge-slate'}`}>
+                            {h.id_verified ? 'Verified' : 'Pending'}
+                          </span>
+                          {h.verification_status && (
+                            <small style={{ color: '#64746E' }}>
+                              KYC: {h.verification_status}
+                            </small>
+                          )}
+                        </div>
                       </td>
                       <td>
                         <div className="ll-btn-row">
                           <button
                             type="button"
                             className="ll-btn ll-btn-primary ll-btn-sm"
+                            disabled={updatingId === h.id}
                             onClick={() => void handleHostApproval(h.id, 'verified', true)}
                           >
-                            {t('approveHost')}
+                            {updatingId === h.id ? 'Saving...' : t('approveHost')}
                           </button>
                           <button
                             type="button"
                             className="ll-btn ll-btn-outline ll-btn-sm"
+                            disabled={updatingId === h.id}
                             onClick={() => void handleToggleIdVerified(h)}
                           >
                             {t('toggleIdVerified')}
@@ -589,6 +694,7 @@ function AdminPortalContent({ profile }: { profile: Profile }) {
                           <button
                             type="button"
                             className="ll-btn ll-btn-danger ll-btn-sm"
+                            disabled={updatingId === h.id}
                             onClick={() => void handleHostApproval(h.id, 'suspended')}
                           >
                             {t('suspendHost')}
@@ -835,6 +941,50 @@ function AdminPortalContent({ profile }: { profile: Profile }) {
           </div>
         )}
       </div>
+
+      {toast && (
+        <div
+          role={toast.type === 'error' ? 'alert' : 'status'}
+          style={{
+            position: 'fixed',
+            bottom: 20,
+            right: 20,
+            zIndex: 1100,
+            maxWidth: 420,
+            padding: '12px 16px',
+            borderRadius: 12,
+            boxShadow: '0 12px 32px rgba(16, 36, 30, 0.2)',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 12,
+            fontSize: 13,
+            fontWeight: 600,
+            lineHeight: 1.4,
+            backgroundColor: toast.type === 'error' ? '#FEE2E2' : '#ECFDF5',
+            color: toast.type === 'error' ? '#991B1B' : '#065F46',
+            border: `1px solid ${toast.type === 'error' ? '#FCA5A5' : '#6EE7B7'}`,
+          }}
+        >
+          <span>{toast.message}</span>
+          <button
+            type="button"
+            aria-label="Dismiss notification"
+            onClick={() => setToast(null)}
+            style={{
+              background: 'transparent',
+              border: 'none',
+              color: 'inherit',
+              fontSize: 16,
+              fontWeight: 700,
+              cursor: 'pointer',
+              padding: 0,
+              lineHeight: 1,
+            }}
+          >
+            ×
+          </button>
+        </div>
+      )}
     </div>
   );
 }
