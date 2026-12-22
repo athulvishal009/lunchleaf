@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { createClient } from '@supabase/supabase-js';
@@ -15,18 +15,45 @@ export default function Login() {
   const [role, setRole] = useState<'guest' | 'host' | 'admin'>('guest');
   const [isSignUp, setIsSignUp] = useState(false);
   const [isForgotPassword, setIsForgotPassword] = useState(false);
-  const [isOtpStep, setIsOtpStep] = useState(false);
+  const [isVerificationSent, setIsVerificationSent] = useState(false);
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
-  const [otp, setOtp] = useState('');
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
 
   const router = useRouter();
+
+  // ഇമെയിലിലെ Verification Link ക്ലിക്ക് ചെയ്ത് തിരികെ വരുമ്പോൾ മെസ്സേജ് കാണിക്കാൻ
+  useEffect(() => {
+    const queryParams = new URLSearchParams(window.location.search);
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+
+    const urlError =
+      queryParams.get('error_description') || hashParams.get('error_description');
+
+    if (urlError) {
+      setError(decodeURIComponent(urlError.replace(/\+/g, ' ')));
+      return;
+    }
+
+    const type = queryParams.get('type') || hashParams.get('type');
+    const hasAuthCallback =
+      Boolean(queryParams.get('code')) ||
+      Boolean(hashParams.get('access_token')) ||
+      type === 'signup';
+
+    if (hasAuthCallback) {
+      setIsSignUp(false);
+      setIsVerificationSent(false);
+      setSuccessMsg(
+        'Your email has been verified! You can now sign in to your account.'
+      );
+    }
+  }, []);
 
   const resetMessages = () => {
     setError('');
@@ -35,9 +62,18 @@ export default function Login() {
 
   const resetFlows = () => {
     setIsForgotPassword(false);
-    setIsOtpStep(false);
-    setOtp('');
+    setIsVerificationSent(false);
     resetMessages();
+  };
+
+  const redirectByRole = (userRole: string) => {
+    if (userRole === 'guest') {
+      router.push('/');
+    } else if (userRole === 'host') {
+      router.push('/host-dashboard');
+    } else if (userRole === 'admin') {
+      router.push('/admin-portal');
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -50,9 +86,9 @@ export default function Login() {
       if (isForgotPassword && role !== 'admin') {
         if (!email.trim()) {
           setError('Please enter your registered email address.');
-          setLoading(false);
           return;
         }
+
         const { error: resetError } = await supabase.auth.resetPasswordForEmail(
           email.trim(),
           {
@@ -64,49 +100,13 @@ export default function Login() {
           setError(resetError.message);
         } else {
           setSuccessMsg(
-            `Password reset instructions have been sent to ${email}. Please check your inbox.`
+            `Password reset instructions have been sent to ${email.trim()}. Please check your inbox.`
           );
         }
-        setLoading(false);
         return;
       }
 
-      // 2. Email OTP Verification step (Guest & Host Registration)
-      if (isOtpStep && role !== 'admin') {
-        const { data, error: verifyError } = await supabase.auth.verifyOtp({
-          email: email.trim(),
-          token: otp.trim(),
-          type: 'signup',
-        });
-
-        if (verifyError) {
-          setError(verifyError.message || 'Invalid OTP. Please enter the 6-digit code sent to your email.');
-          setLoading(false);
-          return;
-        }
-
-        if (data.user) {
-          localStorage.setItem(
-            'll_user',
-            JSON.stringify({
-              id: data.user.id,
-              role,
-              name: fullName.trim(),
-              email: email.trim(),
-            })
-          );
-
-          if (role === 'guest') {
-            router.push('/');
-          } else {
-            router.push('/host-dashboard');
-          }
-        }
-        setLoading(false);
-        return;
-      }
-
-      // 3. Admin fixed credentials check
+      // 2. Admin fixed credentials check (Testing only)
       if (role === 'admin') {
         if (email === 'admin@lunchleaf.com' && password === 'admin123') {
           localStorage.setItem(
@@ -115,24 +115,25 @@ export default function Login() {
           );
           router.push('/admin-portal');
         } else {
-          setError('Invalid Admin credentials. Please check your email and password.');
+          setError(
+            'Invalid Admin credentials. Please check your email and password.'
+          );
         }
-        setLoading(false);
         return;
       }
 
-      // 4. Guest & Host Registration -> Send real OTP via Supabase
+      // 3. Guest & Host Registration -> Send Email Verification Link
       if (isSignUp) {
         if (!fullName.trim()) {
           setError('Please enter your full name.');
-          setLoading(false);
           return;
         }
 
-        const { error: signUpError } = await supabase.auth.signUp({
+        const { data, error: signUpError } = await supabase.auth.signUp({
           email: email.trim(),
           password,
           options: {
+            emailRedirectTo: `${window.location.origin}/login`,
             data: {
               full_name: fullName.trim(),
               role,
@@ -142,17 +143,42 @@ export default function Login() {
 
         if (signUpError) {
           setError(signUpError.message);
-          setLoading(false);
           return;
         }
 
-        setIsOtpStep(true);
-        setSuccessMsg(`A 6-digit verification OTP has been sent to ${email}.`);
-        setLoading(false);
+        // ഈ ഇമെയിൽ കൊണ്ട് മുമ്പേ അക്കൗണ്ട് ഉണ്ടെങ്കിൽ കാണിക്കാനുള്ള ചെക്ക്
+        if (
+          data.user &&
+          Array.isArray(data.user.identities) &&
+          data.user.identities.length === 0
+        ) {
+          setError('An account with this email already exists. Please sign in.');
+          return;
+        }
+
+        // Email confirmation ഓഫ് ആണെങ്കിൽ നേരിട്ട് ലോഗിൻ ആകും
+        if (data.session && data.user) {
+          localStorage.setItem(
+            'll_user',
+            JSON.stringify({
+              id: data.user.id,
+              role,
+              name: fullName.trim(),
+              email: email.trim(),
+            })
+          );
+          redirectByRole(role);
+          return;
+        }
+
+        setIsVerificationSent(true);
+        setSuccessMsg(
+          `A verification link has been sent to ${email.trim()}. Please open your email and click the link to activate your account.`
+        );
         return;
       }
 
-      // 5. Guest & Host Sign In via Supabase
+      // 4. Guest & Host Sign In via Supabase
       const { data: signInData, error: signInError } =
         await supabase.auth.signInWithPassword({
           email: email.trim(),
@@ -160,8 +186,14 @@ export default function Login() {
         });
 
       if (signInError) {
-        setError(signInError.message);
-        setLoading(false);
+        if (signInError.message.toLowerCase().includes('email not confirmed')) {
+          setIsVerificationSent(true);
+          setError(
+            'Your email is not verified yet. Please click the verification link sent to your inbox, or resend it below.'
+          );
+        } else {
+          setError(signInError.message);
+        }
         return;
       }
 
@@ -179,35 +211,45 @@ export default function Login() {
           })
         );
 
-        if (userRole === 'guest') {
-          router.push('/');
-        } else if (userRole === 'host') {
-          router.push('/host-dashboard');
-        }
+        redirectByRole(userRole);
       }
-    } catch (err) {
+    } catch {
       setError('Something went wrong. Please try again.');
     } finally {
       setLoading(false);
     }
   };
 
-  const handleResendOtp = async () => {
+  const handleResendVerification = async () => {
+    if (!email.trim()) {
+      setError('Please enter your email address first.');
+      return;
+    }
+
     resetMessages();
-    setOtp('');
     setLoading(true);
 
-    const { error: resendError } = await supabase.auth.resend({
-      type: 'signup',
-      email: email.trim(),
-    });
+    try {
+      const { error: resendError } = await supabase.auth.resend({
+        type: 'signup',
+        email: email.trim(),
+        options: {
+          emailRedirectTo: `${window.location.origin}/login`,
+        },
+      });
 
-    if (resendError) {
-      setError(resendError.message);
-    } else {
-      setSuccessMsg(`A new OTP has been resent to ${email}.`);
+      if (resendError) {
+        setError(resendError.message);
+      } else {
+        setSuccessMsg(
+          `A new verification link has been resent to ${email.trim()}. Please check your inbox and spam folder.`
+        );
+      }
+    } catch {
+      setError('Could not resend verification email. Please try again.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   return (
@@ -335,6 +377,7 @@ export default function Login() {
           margin: 0 0 20px;
           font-size: 14px;
           color: #64746E;
+          line-height: 1.5;
         }
         .ll-form {
           display: flex;
@@ -358,18 +401,27 @@ export default function Login() {
           background-color: #FFFFFF;
           box-shadow: 0 0 0 3px rgba(26, 60, 52, 0.12);
         }
-        .ll-otp-input {
-          text-align: center;
-          font-size: 20px;
-          font-weight: 700;
-          letter-spacing: 0.35em;
+        .ll-verify-box {
+          padding: 16px;
+          background-color: #FBF9F5;
+          border: 1px solid #D5DCD8;
+          border-radius: 12px;
+          font-size: 14px;
+          line-height: 1.6;
+          color: #1A3C34;
+        }
+        .ll-verify-box p {
+          margin: 0 0 8px;
+        }
+        .ll-verify-box p:last-child {
+          margin-bottom: 0;
         }
         .ll-forgot-row {
           display: flex;
           justify-content: flex-end;
           margin-top: -6px;
         }
-        .ll-otp-actions {
+        .ll-verify-actions {
           display: flex;
           justify-content: space-between;
           align-items: center;
@@ -384,9 +436,13 @@ export default function Login() {
           color: #D97706;
           cursor: pointer;
         }
-        .ll-text-btn:hover {
+        .ll-text-btn:hover:not(:disabled) {
           color: #B45309;
           text-decoration: underline;
+        }
+        .ll-text-btn:disabled {
+          opacity: 0.6;
+          cursor: not-allowed;
         }
         .ll-error {
           padding: 10px 12px;
@@ -483,7 +539,7 @@ export default function Login() {
           {error && <div className="ll-error">{error}</div>}
           {successMsg && <div className="ll-success">{successMsg}</div>}
 
-          {role !== 'admin' && !isForgotPassword && !isOtpStep && (
+          {role !== 'admin' && !isForgotPassword && !isVerificationSent && (
             <div className="ll-mode-toggle">
               <button
                 type="button"
@@ -508,156 +564,160 @@ export default function Login() {
             </div>
           )}
 
-          <form onSubmit={handleSubmit} className="ll-form">
-            <div>
-              <h2 className="ll-role-title">
-                {role === 'admin'
-                  ? 'Admin Portal'
-                  : isOtpStep
-                  ? 'Verify Your Email'
-                  : isForgotPassword
-                  ? `Reset ${role} Password`
-                  : `${role} ${isSignUp ? 'Registration' : 'Sign In'}`}
-              </h2>
-              <p className="ll-role-desc">
-                {role === 'admin'
-                  ? 'Creator & Administrator Authorization.'
-                  : isOtpStep
-                  ? `Enter the 6-digit OTP sent to ${email} to activate your ${role} account.`
-                  : isForgotPassword
-                  ? `Enter your registered ${role} email and we will send you a reset link.`
-                  : isSignUp
-                  ? `Create your ${role} account to manage bookings and meals.`
-                  : `Access your ${role} portal to continue with Lunch Leaf.`}
-              </p>
-            </div>
+          {isVerificationSent && role !== 'admin' ? (
+            <div className="ll-form">
+              <div>
+                <h2 className="ll-role-title">Verify Your Email</h2>
+                <p className="ll-role-desc">
+                  We have sent a confirmation link to <strong>{email}</strong>.
+                </p>
+              </div>
 
-            {isOtpStep && role !== 'admin' ? (
-              <>
+              <div className="ll-verify-box">
+                <p>1. Open your email inbox (check Spam or Junk if needed).</p>
+                <p>2. Click the <strong>Confirm your mail</strong> link.</p>
+                <p>3. Come back here and sign in with your password.</p>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleResendVerification}
+                className="ll-submit"
+                disabled={loading}
+              >
+                {loading ? 'Sending...' : 'Resend Verification Email'}
+              </button>
+
+              <div className="ll-verify-actions">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsVerificationSent(false);
+                    setIsSignUp(true);
+                    resetMessages();
+                  }}
+                  className="ll-text-btn"
+                >
+                  ← Change Email
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsVerificationSent(false);
+                    setIsSignUp(false);
+                    resetMessages();
+                  }}
+                  className="ll-text-btn"
+                >
+                  Back to Sign In →
+                </button>
+              </div>
+            </div>
+          ) : (
+            <form onSubmit={handleSubmit} className="ll-form">
+              <div>
+                <h2 className="ll-role-title">
+                  {role === 'admin'
+                    ? 'Admin Portal'
+                    : isForgotPassword
+                    ? `Reset ${role} Password`
+                    : `${role} ${isSignUp ? 'Registration' : 'Sign In'}`}
+                </h2>
+                <p className="ll-role-desc">
+                  {role === 'admin'
+                    ? 'Creator & Administrator Authorization.'
+                    : isForgotPassword
+                    ? `Enter your registered ${role} email and we will send you a reset link.`
+                    : isSignUp
+                    ? `Create your ${role} account. We will send a verification link to your email.`
+                    : `Access your ${role} portal to continue with Lunch Leaf.`}
+                </p>
+              </div>
+
+              {isSignUp && role !== 'admin' && !isForgotPassword && (
                 <input
                   type="text"
-                  inputMode="numeric"
-                  maxLength={6}
-                  placeholder="000000"
-                  className="ll-input ll-otp-input"
-                  value={otp}
-                  onChange={(e) => setOtp(e.target.value.replace(/\D/g, ''))}
+                  placeholder="Full Name"
+                  className="ll-input"
+                  value={fullName}
+                  onChange={(e) => setFullName(e.target.value)}
                   required
                 />
+              )}
 
-                <button type="submit" className="ll-submit" disabled={loading}>
-                  {loading ? 'Verifying...' : 'Verify & Create Account'}
-                </button>
+              <input
+                type="email"
+                placeholder={
+                  role === 'admin'
+                    ? 'Admin Email'
+                    : role === 'host'
+                    ? 'Business Email'
+                    : 'Email Address'
+                }
+                className="ll-input"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                required
+              />
 
-                <div className="ll-otp-actions">
+              {!isForgotPassword && (
+                <input
+                  type="password"
+                  placeholder={role === 'admin' ? 'Admin Password' : 'Password'}
+                  className="ll-input"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  required
+                />
+              )}
+
+              {role !== 'admin' && !isSignUp && !isForgotPassword && (
+                <div className="ll-forgot-row">
                   <button
                     type="button"
                     onClick={() => {
-                      setIsOtpStep(false);
-                      setOtp('');
+                      setIsForgotPassword(true);
                       resetMessages();
                     }}
                     className="ll-text-btn"
                   >
-                    ← Change Email
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleResendOtp}
-                    className="ll-text-btn"
-                    disabled={loading}
-                  >
-                    Resend OTP
+                    Forgot password?
                   </button>
                 </div>
-              </>
-            ) : (
-              <>
-                {isSignUp && role !== 'admin' && !isForgotPassword && (
-                  <input
-                    type="text"
-                    placeholder="Full Name"
-                    className="ll-input"
-                    value={fullName}
-                    onChange={(e) => setFullName(e.target.value)}
-                    required
-                  />
-                )}
+              )}
 
-                <input
-                  type="email"
-                  placeholder={
-                    role === 'admin'
-                      ? 'Admin Email'
-                      : role === 'host'
-                      ? 'Business Email'
-                      : 'Email Address'
-                  }
-                  className="ll-input"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  required
-                />
+              <button
+                type="submit"
+                className={`ll-submit ${role === 'admin' ? 'amber' : ''}`}
+                disabled={loading}
+              >
+                {loading
+                  ? 'Please wait...'
+                  : role === 'admin'
+                  ? 'Authenticate Creator'
+                  : isForgotPassword
+                  ? 'Send Reset Link'
+                  : isSignUp
+                  ? 'Create Account & Send Link'
+                  : `Sign In as ${role}`}
+              </button>
 
-                {!isForgotPassword && (
-                  <input
-                    type="password"
-                    placeholder={role === 'admin' ? 'Admin Password' : 'Password'}
-                    className="ll-input"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    required
-                  />
-                )}
-
-                {role !== 'admin' && !isSignUp && !isForgotPassword && (
-                  <div className="ll-forgot-row">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsForgotPassword(true);
-                        resetMessages();
-                      }}
-                      className="ll-text-btn"
-                    >
-                      Forgot password?
-                    </button>
-                  </div>
-                )}
-
-                <button
-                  type="submit"
-                  className={`ll-submit ${role === 'admin' ? 'amber' : ''}`}
-                  disabled={loading}
-                >
-                  {loading
-                    ? 'Please wait...'
-                    : role === 'admin'
-                    ? 'Authenticate Creator'
-                    : isForgotPassword
-                    ? 'Send Reset Link'
-                    : isSignUp
-                    ? 'Send Verification OTP'
-                    : `Sign In as ${role}`}
-                </button>
-
-                {isForgotPassword && role !== 'admin' && (
-                  <div className="ll-secondary-action">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsForgotPassword(false);
-                        resetMessages();
-                      }}
-                      className="ll-text-btn"
-                    >
-                      ← Back to Sign In
-                    </button>
-                  </div>
-                )}
-              </>
-            )}
-          </form>
+              {isForgotPassword && role !== 'admin' && (
+                <div className="ll-secondary-action">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsForgotPassword(false);
+                      resetMessages();
+                    }}
+                    className="ll-text-btn"
+                  >
+                    ← Back to Sign In
+                  </button>
+                </div>
+              )}
+            </form>
+          )}
 
           <p className="ll-footer-note">
             Wrapped with love ♥ Lunch Leaf, Kochi
