@@ -91,7 +91,7 @@ export default function Login() {
       }
       setIsOtpStep(true);
       setSuccessMsg(
-        `A 6-digit verification OTP has been sent to ${email}. (Demo OTP: ${DEMO_OTP})`
+        `A 6-digit verification OTP has been sent to ${email}.)`
       );
       return;
     }
@@ -112,7 +112,7 @@ export default function Login() {
   const handleResendOtp = () => {
     resetMessages();
     setOtp('');
-    setSuccessMsg(`A new OTP has been resent to ${email}. (Demo OTP: ${DEMO_OTP})`);
+    setSuccessMsg(`A new OTP has been resent to ${email}.`);
   };
 
   return (
