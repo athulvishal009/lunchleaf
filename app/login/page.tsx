@@ -6,7 +6,7 @@ import { useRouter } from 'next/navigation';
 import {
   supabase,
   getRoleDashboardPath,
-  normalizeRole,
+  resolveUserRole,
   isSupabaseConfigured,
   type UserRole,
 } from '@/lib/supabase';
@@ -75,23 +75,55 @@ export default function Login() {
 
   const fetchAuthoritativeRole = async (
     userId: string,
-    fallbackRole: unknown
-  ): Promise<{ role: UserRole; fullName: string }> => {
+    metadataRole: unknown
+  ): Promise<{ role: UserRole; fullName: string; profileError: string | null }> => {
     try {
-      const { data } = await supabase
+      const { data, error: profileError } = await supabase
         .from('profiles')
-        .select('role, full_name')
+        .select('*')
         .eq('id', userId)
         .maybeSingle();
 
-      if (data) {
+      if (profileError) {
+        console.error(
+          '[LunchLeaf Auth] Failed to read profile from public.profiles:',
+          profileError.message,
+          profileError
+        );
         return {
-          role: normalizeRole(data.role || fallbackRole),
-          fullName: data.full_name || '',
+          role: resolveUserRole(null, metadataRole),
+          fullName: '',
+          profileError: profileError.message,
         };
       }
-    } catch {}
-    return { role: normalizeRole(fallbackRole), fullName: '' };
+
+      if (!data) {
+        console.warn(
+          '[LunchLeaf Auth] No matching row found in public.profiles (missing or blocked by RLS); falling back to user_metadata.role.',
+          { userId }
+        );
+        return {
+          role: resolveUserRole(null, metadataRole),
+          fullName: '',
+          profileError: null,
+        };
+      }
+
+      const resolvedRole = resolveUserRole(data, metadataRole);
+      return {
+        role: resolvedRole,
+        fullName: typeof data.full_name === 'string' ? data.full_name.trim() : '',
+        profileError: null,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error('[LunchLeaf Auth] Unexpected error reading profile:', msg, err);
+      return {
+        role: resolveUserRole(null, metadataRole),
+        fullName: '',
+        profileError: msg,
+      };
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -221,15 +253,21 @@ export default function Login() {
       if (signInData.user) {
         const profileInfo = await fetchAuthoritativeRole(
           signInData.user.id,
-          signInData.user.user_metadata?.role || role
+          signInData.user.user_metadata?.role
         );
 
-        // Enforce Admin tab authorization against authoritative profile role
+        // Enforce Admin tab authorization against authoritative profile role (or metadata fallback)
         if (role === 'admin' && profileInfo.role !== 'admin') {
           await supabase.auth.signOut();
-          setError(
-            'This account does not have Administrator privileges. Please sign in with your Guest or Host tab.'
-          );
+          if (profileInfo.profileError) {
+            setError(
+              `Could not verify your Admin role from the profiles table: ${profileInfo.profileError}. Check the browser console for details.`
+            );
+          } else {
+            setError(
+              'This account does not have Administrator privileges. Please sign in with your Guest or Host tab.'
+            );
+          }
           return;
         }
 

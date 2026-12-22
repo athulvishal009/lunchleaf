@@ -7,6 +7,7 @@ import {
   supabase,
   getRoleDashboardPath,
   normalizeRole,
+  resolveUserRole,
   type Profile,
   type UserRole,
 } from '@/lib/supabase';
@@ -62,22 +63,43 @@ export function AuthGuard({ allowedRoles, children }: AuthGuardProps) {
 
         let resolved: Profile = fallbackProfile;
         try {
-          const { data } = await supabase
+          const { data, error: profileError } = await supabase
             .from('profiles')
-            .select('id, full_name, email, phone, role, approval_status, id_verified, created_at')
+            .select('*')
             .eq('id', user.id)
             .maybeSingle();
 
-          if (data) {
+          if (profileError) {
+            console.error(
+              '[LunchLeaf AuthGuard] Failed to read profile from public.profiles:',
+              profileError.message,
+              profileError
+            );
+          } else if (data) {
+            const resolvedRole = resolveUserRole(data, user.user_metadata?.role);
             resolved = {
               ...fallbackProfile,
               ...data,
-              role: normalizeRole(data.role || fallbackRole),
-              full_name: data.full_name?.trim() || fallbackProfile.full_name,
+              role: resolvedRole,
+              approval_status:
+                resolvedRole === 'admin'
+                  ? 'verified'
+                  : (data.approval_status ?? fallbackProfile.approval_status),
+              full_name:
+                typeof data.full_name === 'string' && data.full_name.trim()
+                  ? data.full_name.trim()
+                  : fallbackProfile.full_name,
               email: data.email || fallbackProfile.email,
             };
+          } else {
+            console.warn(
+              '[LunchLeaf AuthGuard] No matching row in public.profiles; falling back to user_metadata.role.',
+              { userId: user.id }
+            );
           }
-        } catch {}
+        } catch (err) {
+          console.error('[LunchLeaf AuthGuard] Unexpected error reading profile:', err);
+        }
 
         if (!active) return;
 

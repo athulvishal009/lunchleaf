@@ -7,6 +7,7 @@ import {
   supabase,
   getRoleDashboardPath,
   normalizeRole,
+  resolveUserRole,
   type UserRole,
 } from '@/lib/supabase';
 import { useI18n } from '@/lib/i18n';
@@ -51,21 +52,35 @@ export function UserBar() {
     ): Promise<ActiveUser> => {
       const fallback = buildUserFromMetadata(userId, email, metadata);
       try {
-        const { data } = await supabase
+        const { data, error: profileError } = await supabase
           .from('profiles')
-          .select('full_name, email, role')
+          .select('*')
           .eq('id', userId)
           .maybeSingle();
+
+        if (profileError) {
+          console.error(
+            '[LunchLeaf UserBar] Failed to read profile from public.profiles:',
+            profileError.message,
+            profileError
+          );
+          return fallback;
+        }
 
         if (data) {
           return {
             id: userId,
-            name: data.full_name?.trim() || fallback.name,
+            name:
+              typeof data.full_name === 'string' && data.full_name.trim()
+                ? data.full_name.trim()
+                : fallback.name,
             email: data.email || fallback.email,
-            role: normalizeRole(data.role || fallback.role),
+            role: resolveUserRole(data, metadata?.role),
           };
         }
-      } catch {}
+      } catch (err) {
+        console.error('[LunchLeaf UserBar] Unexpected error reading profile:', err);
+      }
       return fallback;
     },
     []
