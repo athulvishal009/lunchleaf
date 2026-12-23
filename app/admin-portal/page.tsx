@@ -1,12 +1,16 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
+import { AccountReports } from '@/components/AccountReports';
 import { AuthGuard } from '@/components/AuthGuard';
+import { PrintableInvoice } from '@/components/PrintableInvoice';
 import {
   supabase,
   calculateKeralaGst,
   formatINR,
+  formatPaymentMethod,
   formatSupabaseError,
+  isBookingLocationUnlocked,
   type ApprovalStatus,
   type Booking,
   type Listing,
@@ -26,12 +30,14 @@ function csvEscape(value: string | number | null | undefined): string {
 
 function AdminPortalContent({ profile }: { profile: Profile }) {
   const { t } = useI18n();
-  const [tab, setTab] = useState<'hosts' | 'kyc' | 'listings' | 'ledger'>('hosts');
+  const [tab, setTab] = useState<'hosts' | 'kyc' | 'listings' | 'ledger' | 'reports'>('hosts');
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [listings, setListings] = useState<Listing[]>([]);
   const [bookings, setBookings] = useState<Booking[]>([]);
   const [loading, setLoading] = useState(true);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
+  const [markingPaidId, setMarkingPaidId] = useState<string | null>(null);
+  const [invoiceBooking, setInvoiceBooking] = useState<Booking | null>(null);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [toast, setToast] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
@@ -68,7 +74,7 @@ function AdminPortalContent({ profile }: { profile: Profile }) {
           .order('created_at', { ascending: false }),
         supabase
           .from('listings')
-          .select('id, host_id, title, description, price_inr, available_slots, is_active, address, maps_url, created_at')
+          .select('id, host_id, title, description, price_inr, available_slots, is_active, area_name, address, maps_url, created_at')
           .order('created_at', { ascending: false }),
         supabase
           .from('bookings')
@@ -100,6 +106,7 @@ function AdminPortalContent({ profile }: { profile: Profile }) {
         allBookings.map((b) => ({
           ...b,
           listing_title: listingMap.get(b.listing_id)?.title || 'Homemade Meal',
+          listing_area_name: listingMap.get(b.listing_id)?.area_name || '',
           guest_name: profileMap.get(b.guest_id)?.full_name || 'Guest',
           guest_email: profileMap.get(b.guest_id)?.email || '',
           host_name: profileMap.get(b.host_id)?.full_name || 'Host',
@@ -354,6 +361,40 @@ function AdminPortalContent({ profile }: { profile: Profile }) {
     }
   };
 
+  const handleMarkCashPaid = async (booking: Booking) => {
+    setMarkingPaidId(booking.id);
+    setError('');
+    setSuccess('');
+    try {
+      const { data: updatedRows, error: updateError } = await supabase
+        .from('bookings')
+        .update({ payment_status: 'paid' })
+        .eq('id', booking.id)
+        .select('id, payment_status');
+
+      if (updateError) {
+        console.error('[LunchLeaf Admin] Mark cash paid failed:', updateError);
+        throw updateError;
+      }
+      if (!updatedRows || updatedRows.length === 0) {
+        throw new Error('Could not mark order as paid (no rows changed).');
+      }
+
+      setBookings((prev) =>
+        prev.map((b) => (b.id === booking.id ? { ...b, payment_status: 'paid' } : b))
+      );
+      const msg = `Order #${booking.id.slice(0, 8).toUpperCase()} marked as Paid.`;
+      setSuccess(msg);
+      showToast('success', msg);
+    } catch (err) {
+      const msg = formatSupabaseError(err, 'Could not mark cash order as paid.');
+      setError(msg);
+      showToast('error', msg);
+    } finally {
+      setMarkingPaidId(null);
+    }
+  };
+
   const handleDownloadCsv = () => {
     const headers = [
       'Booking ID',
@@ -512,6 +553,13 @@ function AdminPortalContent({ profile }: { profile: Profile }) {
             onClick={() => setTab('ledger')}
           >
             {t('gstLedger')} ({bookings.length})
+          </button>
+          <button
+            type="button"
+            className={`ll-portal-tab ${tab === 'reports' ? 'active' : ''}`}
+            onClick={() => setTab('reports')}
+          >
+            Account Reports
           </button>
         </div>
 
@@ -871,6 +919,13 @@ function AdminPortalContent({ profile }: { profile: Profile }) {
               </div>
             )}
           </div>
+        ) : tab === 'reports' ? (
+          <AccountReports
+            mode="admin"
+            bookings={bookings}
+            listings={listings}
+            hosts={hosts}
+          />
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             <div className="ll-btn-row" style={{ justifyContent: 'space-between' }}>
@@ -902,7 +957,9 @@ function AdminPortalContent({ profile }: { profile: Profile }) {
                       <th>CGST (2.5%)</th>
                       <th>SGST (2.5%)</th>
                       <th>Total</th>
+                      <th>Payment</th>
                       <th>Status</th>
+                      <th>Actions</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -922,6 +979,16 @@ function AdminPortalContent({ profile }: { profile: Profile }) {
                           <td>{formatINR(gst.sgst)}</td>
                           <td><strong>{formatINR(b.total_amount)}</strong></td>
                           <td>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 3, alignItems: 'flex-start' }}>
+                              <span className="ll-badge ll-badge-slate">
+                                {formatPaymentMethod(b.payment_method)}
+                              </span>
+                              <small style={{ color: '#64746E', textTransform: 'capitalize' }}>
+                                {b.payment_status.replace('_', ' ')}
+                              </small>
+                            </div>
+                          </td>
+                          <td>
                             <span
                               className={`ll-badge ${
                                 b.booking_status === 'completed' || b.booking_status === 'confirmed'
@@ -934,6 +1001,31 @@ function AdminPortalContent({ profile }: { profile: Profile }) {
                               {b.booking_status}
                             </span>
                           </td>
+                          <td>
+                            <div className="ll-btn-row">
+                              {b.payment_method === 'cash' &&
+                                b.payment_status !== 'paid' &&
+                                b.booking_status !== 'cancelled' && (
+                                  <button
+                                    type="button"
+                                    className="ll-btn ll-btn-primary ll-btn-sm"
+                                    disabled={markingPaidId === b.id}
+                                    onClick={() => void handleMarkCashPaid(b)}
+                                  >
+                                    {markingPaidId === b.id ? 'Saving...' : '₹ Mark Paid'}
+                                  </button>
+                                )}
+                              {isBookingLocationUnlocked(b.booking_status) && (
+                                <button
+                                  type="button"
+                                  className="ll-btn ll-btn-outline ll-btn-sm"
+                                  onClick={() => setInvoiceBooking(b)}
+                                >
+                                  🖨 Invoice
+                                </button>
+                              )}
+                            </div>
+                          </td>
                         </tr>
                       );
                     })}
@@ -944,6 +1036,13 @@ function AdminPortalContent({ profile }: { profile: Profile }) {
           </div>
         )}
       </div>
+
+      {invoiceBooking && (
+        <PrintableInvoice
+          booking={invoiceBooking}
+          onClose={() => setInvoiceBooking(null)}
+        />
+      )}
 
       {toast && (
         <div

@@ -5,12 +5,15 @@ import { AuthGuard } from '@/components/AuthGuard';
 import { BookingChat, useBookingUnreadCounts } from '@/components/BookingChat';
 import { ChatModal } from '@/components/ChatModal';
 import { DishPhotoGallery } from '@/components/DishPhotoGallery';
+import { PrintableInvoice } from '@/components/PrintableInvoice';
 import { VerificationUploadCard } from '@/components/VerificationUploadCard';
 import {
   supabase,
   calculateKeralaGst,
   formatINR,
+  formatPaymentMethod,
   formatSupabaseError,
+  getLocalDateIso,
   isBookingLocationUnlocked,
   type Booking,
   type BookingStatus,
@@ -40,9 +43,7 @@ const CATEGORY_FILTERS: Array<'All' | DishCategory> = [
 ];
 
 function getTodayIso(): string {
-  const d = new Date();
-  const local = new Date(d.getTime() - d.getTimezoneOffset() * 60000);
-  return local.toISOString().slice(0, 10);
+  return getLocalDateIso();
 }
 
 function getStatusBadgeClass(status: BookingStatus): string {
@@ -74,9 +75,10 @@ function GuestDashboardContent({ profile: initialProfile }: { profile: Profile }
   const [upiId, setUpiId] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
-  // Chat state
+  // Chat & Invoice state
   const [openChatBookingId, setOpenChatBookingId] = useState<string | null>(null);
   const [inquiryDish, setInquiryDish] = useState<Listing | null>(null);
+  const [invoiceBooking, setInvoiceBooking] = useState<Booking | null>(null);
 
   useEffect(() => {
     setProfile(initialProfile);
@@ -199,6 +201,8 @@ function GuestDashboardContent({ profile: initialProfile }: { profile: Profile }
             ...b,
             listing_title: listing?.title || 'Homemade Kerala Meal',
             listing_area_name,
+            guest_name: profile.full_name || 'Guest',
+            guest_email: profile.email || '',
             host_name: hostNameMap.get(b.host_id) || 'Lunch Leaf Host',
             revealed_address,
             revealed_landmark,
@@ -218,6 +222,45 @@ function GuestDashboardContent({ profile: initialProfile }: { profile: Profile }
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  // Real-time stock updates when other guests place orders or hosts restock
+  useEffect(() => {
+    const channel = supabase
+      .channel('ll-guest-listings-stock')
+      .on(
+        'postgres_changes',
+        { event: 'UPDATE', schema: 'public', table: 'listings' },
+        (payload) => {
+          const updated = payload.new as { id?: string; available_slots?: number; is_active?: boolean };
+          if (!updated?.id) return;
+          setListings((prev) =>
+            prev.map((item) =>
+              item.id === updated.id
+                ? {
+                    ...item,
+                    available_slots:
+                      typeof updated.available_slots === 'number'
+                        ? updated.available_slots
+                        : item.available_slots,
+                    is_active:
+                      typeof updated.is_active === 'boolean' ? updated.is_active : item.is_active,
+                  }
+                : item
+            )
+          );
+          setSelectedListing((prev) =>
+            prev && prev.id === updated.id && typeof updated.available_slots === 'number'
+              ? { ...prev, available_slots: updated.available_slots }
+              : prev
+          );
+        }
+      )
+      .subscribe();
+
+    return () => {
+      void supabase.removeChannel(channel);
+    };
+  }, []);
 
   const filteredListings = useMemo(() => {
     return listings.filter((item) => {
@@ -252,39 +295,71 @@ function GuestDashboardContent({ profile: initialProfile }: { profile: Profile }
     e.preventDefault();
     if (!selectedListing) return;
 
+    if (selectedListing.available_slots <= 0) {
+      setError(`"${selectedListing.title}" is currently sold out.`);
+      return;
+    }
+
+    if (quantity > selectedListing.available_slots) {
+      setError(
+        `Only ${selectedListing.available_slots} left for "${selectedListing.title}". Please lower your quantity.`
+      );
+      return;
+    }
+
     setSubmitting(true);
     setError('');
     setSuccess('');
     try {
-      const payload = {
-        guest_id: profile.id,
-        host_id: selectedListing.host_id,
-        listing_id: selectedListing.id,
-        booking_date: bookingDate,
-        slot_time: slotTime,
-        quantity,
-        subtotal_amount: checkoutTotals.subtotal,
-        gst_amount: checkoutTotals.gstAmount,
-        total_amount: checkoutTotals.totalAmount,
-        payment_method: paymentMethod,
-        payment_status: 'advance_paid',
-        booking_status: 'pending',
-        notes: notes.trim() || null,
-      };
-
-      const { error: insertError } = await supabase.from('bookings').insert(payload);
-      if (insertError) throw insertError;
-
-      setSelectedListing(null);
-      setSuccess(
-        `Booking requested for "${selectedListing.title}"! Advance test payment (${formatINR(
-          checkoutTotals.advanceAmount
-        )}) recorded via ${paymentMethod.toUpperCase()}. Exact address & Google Maps link unlock once your host confirms.`
+      const { data: rpcData, error: rpcError } = await supabase.rpc(
+        'place_order_and_deduct_stock',
+        {
+          p_listing_id: selectedListing.id,
+          p_quantity: quantity,
+          p_booking_date: bookingDate,
+          p_slot_time: slotTime,
+          p_payment_method: paymentMethod,
+          p_notes: notes.trim() || null,
+        }
       );
+
+      if (rpcError) {
+        console.error('[LunchLeaf Guest] place_order_and_deduct_stock failed:', rpcError);
+        throw rpcError;
+      }
+
+      const result = rpcData as
+        | { remaining_stock?: number; total_amount?: number; advance_amount?: number; payment_status?: string }
+        | null;
+      const nextStock =
+        typeof result?.remaining_stock === 'number'
+          ? result.remaining_stock
+          : Math.max(0, selectedListing.available_slots - quantity);
+
+      setListings((prev) =>
+        prev.map((item) =>
+          item.id === selectedListing.id ? { ...item, available_slots: nextStock } : item
+        )
+      );
+
+      const confirmedTitle = selectedListing.title;
+      setSelectedListing(null);
+      if (paymentMethod === 'cash') {
+        setSuccess(
+          `Order placed for "${confirmedTitle}" (×${quantity})! Payment method: Cash (Pay at Dine-in). Payment stays pending until marked paid by your host or admin.`
+        );
+      } else {
+        setSuccess(
+          `Booking requested for "${confirmedTitle}" (×${quantity})! Advance test payment (${formatINR(
+            result?.advance_amount ?? checkoutTotals.advanceAmount
+          )}) recorded via ${formatPaymentMethod(paymentMethod)}. Exact address & Google Maps link unlock once your host confirms.`
+        );
+      }
       setTab('bookings');
       await loadData();
     } catch (err) {
       setError(formatSupabaseError(err, 'Failed to submit booking.'));
+      await loadData();
     } finally {
       setSubmitting(false);
     }
@@ -453,10 +528,20 @@ function GuestDashboardContent({ profile: initialProfile }: { profile: Profile }
                     </div>
 
                     <div className="ll-btn-row" style={{ justifyContent: 'space-between', marginTop: 'auto' }}>
-                      <span className={`ll-badge ${item.available_slots > 0 ? 'll-badge-green' : 'll-badge-red'}`}>
-                        {item.available_slots > 0
-                          ? `${item.available_slots} slots left`
-                          : 'Sold out'}
+                      <span
+                        className={`ll-badge ${
+                          item.available_slots <= 0
+                            ? 'll-badge-red'
+                            : item.available_slots <= 3
+                            ? 'll-badge-amber'
+                            : 'll-badge-green'
+                        }`}
+                      >
+                        {item.available_slots <= 0
+                          ? 'Sold Out'
+                          : item.available_slots <= 3
+                          ? `Low Stock (${item.available_slots} left)`
+                          : `${item.available_slots} slots left`}
                       </span>
                       <div className="ll-btn-row">
                         <button
@@ -472,7 +557,7 @@ function GuestDashboardContent({ profile: initialProfile }: { profile: Profile }
                           disabled={item.available_slots <= 0}
                           onClick={() => openCheckout(item)}
                         >
-                          {t('bookNow')} →
+                          {item.available_slots <= 0 ? 'Sold Out' : `${t('bookNow')} →`}
                         </button>
                       </div>
                     </div>
@@ -513,7 +598,7 @@ function GuestDashboardContent({ profile: initialProfile }: { profile: Profile }
                           {b.booking_status}
                         </span>
                         <span className="ll-badge ll-badge-slate">
-                          {b.payment_method.toUpperCase()} • {b.payment_status.replace('_', ' ')}
+                          {formatPaymentMethod(b.payment_method)} • {b.payment_status.replace('_', ' ')}
                         </span>
                       </div>
                     </div>
@@ -588,6 +673,16 @@ function GuestDashboardContent({ profile: initialProfile }: { profile: Profile }
                           💬 {t('chatWithHost')}
                           {unread > 0 && <span className="ll-badge-unread">{unread}</span>}
                         </button>
+
+                        {isUnlocked && (
+                          <button
+                            type="button"
+                            className="ll-btn ll-btn-outline ll-btn-sm"
+                            onClick={() => setInvoiceBooking(b)}
+                          >
+                            🖨 Print Invoice
+                          </button>
+                        )}
 
                         {b.booking_status === 'pending' && (
                           <button
@@ -729,18 +824,28 @@ function GuestDashboardContent({ profile: initialProfile }: { profile: Profile }
               <div className="ll-field">
                 <label>{t('paymentMethod')}</label>
                 <div className="ll-payment-grid">
-                  {(['upi', 'card', 'netbanking'] as const).map((method) => (
+                  {(['cash', 'upi', 'card'] as const).map((method) => (
                     <button
                       key={method}
                       type="button"
                       className={`ll-payment-option ${paymentMethod === method ? 'active' : ''}`}
                       onClick={() => setPaymentMethod(method)}
                     >
-                      {method === 'upi' ? '📱 UPI' : method === 'card' ? '💳 Card' : '🏦 Net Banking'}
+                      {method === 'cash'
+                        ? '💵 Cash (Pay at Dine-in)'
+                        : method === 'upi'
+                        ? '📱 Google Pay / UPI'
+                        : '💳 Card'}
                     </button>
                   ))}
                 </div>
               </div>
+
+              {paymentMethod === 'cash' && (
+                <div className="ll-privacy-box">
+                  💵 Pay directly to your host at dine-in. Your order will be recorded as <strong>payment pending</strong> until your host or admin marks it <strong>paid</strong>.
+                </div>
+              )}
 
               {paymentMethod === 'upi' && (
                 <div className="ll-field">
@@ -794,13 +899,30 @@ function GuestDashboardContent({ profile: initialProfile }: { profile: Profile }
                 >
                   {t('cancel')}
                 </button>
-                <button type="submit" className="ll-btn ll-btn-amber" disabled={submitting}>
-                  {submitting ? t('loading') : t('confirmAndPay')}
+                <button
+                  type="submit"
+                  className="ll-btn ll-btn-amber"
+                  disabled={submitting || selectedListing.available_slots <= 0}
+                >
+                  {submitting
+                    ? t('loading')
+                    : selectedListing.available_slots <= 0
+                    ? 'Sold Out'
+                    : paymentMethod === 'cash'
+                    ? 'Confirm Order (Cash at Dine-in)'
+                    : t('confirmAndPay')}
                 </button>
               </div>
             </form>
           </div>
         </div>
+      )}
+
+      {invoiceBooking && (
+        <PrintableInvoice
+          booking={invoiceBooking}
+          onClose={() => setInvoiceBooking(null)}
+        />
       )}
     </div>
   );

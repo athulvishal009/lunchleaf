@@ -2,15 +2,19 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AuthGuard } from '@/components/AuthGuard';
+import { AccountReports } from '@/components/AccountReports';
 import { BookingChat, useBookingUnreadCounts } from '@/components/BookingChat';
 import { ChatModal } from '@/components/ChatModal';
 import { DishPhotoGallery } from '@/components/DishPhotoGallery';
+import { PrintableInvoice } from '@/components/PrintableInvoice';
 import { VerificationUploadCard } from '@/components/VerificationUploadCard';
 import { checkMessageForContactInfo } from '@/lib/contactFilter';
 import {
   supabase,
   formatINR,
+  formatPaymentMethod,
   formatSupabaseError,
+  isBookingLocationUnlocked,
   type ApprovalStatus,
   type Booking,
   type BookingStatus,
@@ -65,13 +69,17 @@ function getBookingBadge(status: BookingStatus): string {
 function HostDashboardContent({ profile: initialProfile }: { profile: Profile }) {
   const { t } = useI18n();
   const [profile, setProfile] = useState<Profile>(initialProfile);
-  const [tab, setTab] = useState<'bookings' | 'listings' | 'inbox' | 'kyc'>('bookings');
+  const [tab, setTab] = useState<'bookings' | 'listings' | 'reports' | 'inbox' | 'kyc'>('bookings');
   const [listings, setListings] = useState<Listing[]>([]);
   const [bookings, setBookings] = useState<Booking[]>([]);
   const [threads, setThreads] = useState<InboxThread[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
+  const [stockDrafts, setStockDrafts] = useState<Record<string, string>>({});
+  const [savingStockId, setSavingStockId] = useState<string | null>(null);
+  const [markingPaidId, setMarkingPaidId] = useState<string | null>(null);
+  const [invoiceBooking, setInvoiceBooking] = useState<Booking | null>(null);
 
   // Listing editor state
   const [editingListingId, setEditingListingId] = useState<string | null>(null);
@@ -188,9 +196,20 @@ function HostDashboardContent({ profile: initialProfile }: { profile: Profile })
 
       const myListings = (listingsRes.data || []) as Listing[];
       setListings(myListings);
+      setStockDrafts((prev) => {
+        const next: Record<string, string> = { ...prev };
+        myListings.forEach((l) => {
+          next[l.id] = String(l.available_slots ?? 0);
+        });
+        return next;
+      });
 
       const titleMap = new Map<string, string>();
-      myListings.forEach((l) => titleMap.set(l.id, l.title));
+      const areaMap = new Map<string, string>();
+      myListings.forEach((l) => {
+        titleMap.set(l.id, l.title);
+        areaMap.set(l.id, l.area_name || '');
+      });
 
       const rawBookings = (bookingsRes.data || []) as Booking[];
       const guestIds = Array.from(new Set(rawBookings.map((b) => b.guest_id)));
@@ -210,7 +229,10 @@ function HostDashboardContent({ profile: initialProfile }: { profile: Profile })
         rawBookings.map((b) => ({
           ...b,
           listing_title: titleMap.get(b.listing_id) || 'Homemade Meal',
+          listing_area_name: areaMap.get(b.listing_id) || '',
           guest_name: guestMap.get(b.guest_id) || 'Guest',
+          host_name: profile.full_name || 'Host',
+          host_email: profile.email || '',
         }))
       );
 
@@ -391,6 +413,69 @@ function HostDashboardContent({ profile: initialProfile }: { profile: Profile })
     }
   };
 
+  const handleQuickRestock = async (item: Listing) => {
+    const rawVal = stockDrafts[item.id];
+    const parsed = Math.max(0, Math.floor(Number(rawVal)));
+    if (!Number.isFinite(parsed)) {
+      setError('Please enter a valid non-negative quantity.');
+      return;
+    }
+
+    setSavingStockId(item.id);
+    setError('');
+    setSuccess('');
+    try {
+      const { data: updatedRows, error: updateError } = await supabase
+        .from('listings')
+        .update({ available_slots: parsed })
+        .eq('id', item.id)
+        .eq('host_id', profile.id)
+        .select('id, available_slots');
+
+      if (updateError) throw updateError;
+      if (!updatedRows || updatedRows.length === 0) {
+        throw new Error('Could not update stock (no rows changed).');
+      }
+
+      setListings((prev) =>
+        prev.map((l) => (l.id === item.id ? { ...l, available_slots: parsed } : l))
+      );
+      setSuccess(`Updated stock for "${item.title}" to ${parsed}.`);
+    } catch (err) {
+      setError(formatSupabaseError(err, 'Could not update available quantity.'));
+    } finally {
+      setSavingStockId(null);
+    }
+  };
+
+  const handleMarkCashPaid = async (booking: Booking) => {
+    setMarkingPaidId(booking.id);
+    setError('');
+    setSuccess('');
+    try {
+      const { data: updatedRows, error: updateError } = await supabase
+        .from('bookings')
+        .update({ payment_status: 'paid' })
+        .eq('id', booking.id)
+        .eq('host_id', profile.id)
+        .select('id, payment_status');
+
+      if (updateError) throw updateError;
+      if (!updatedRows || updatedRows.length === 0) {
+        throw new Error('Could not mark order as paid (no rows changed).');
+      }
+
+      setBookings((prev) =>
+        prev.map((b) => (b.id === booking.id ? { ...b, payment_status: 'paid' } : b))
+      );
+      setSuccess(`Order #${booking.id.slice(0, 8).toUpperCase()} marked as Paid.`);
+    } catch (err) {
+      setError(formatSupabaseError(err, 'Could not mark cash order as paid.'));
+    } finally {
+      setMarkingPaidId(null);
+    }
+  };
+
   const handleBookingStatus = async (bookingId: string, status: BookingStatus) => {
     setError('');
     try {
@@ -501,6 +586,13 @@ function HostDashboardContent({ profile: initialProfile }: { profile: Profile })
           </button>
           <button
             type="button"
+            className={`ll-portal-tab ${tab === 'reports' ? 'active' : ''}`}
+            onClick={() => setTab('reports')}
+          >
+            Account Reports
+          </button>
+          <button
+            type="button"
             className={`ll-portal-tab ${tab === 'inbox' ? 'active' : ''}`}
             onClick={() => setTab('inbox')}
           >
@@ -590,6 +682,27 @@ function HostDashboardContent({ profile: initialProfile }: { profile: Profile })
                             ✓ {t('markCompleted')}
                           </button>
                         )}
+                        {b.payment_method === 'cash' &&
+                          b.payment_status !== 'paid' &&
+                          b.booking_status !== 'cancelled' && (
+                            <button
+                              type="button"
+                              className="ll-btn ll-btn-primary ll-btn-sm"
+                              disabled={markingPaidId === b.id}
+                              onClick={() => void handleMarkCashPaid(b)}
+                            >
+                              {markingPaidId === b.id ? 'Saving...' : '₹ Mark Paid'}
+                            </button>
+                          )}
+                        {isBookingLocationUnlocked(b.booking_status) && (
+                          <button
+                            type="button"
+                            className="ll-btn ll-btn-outline ll-btn-sm"
+                            onClick={() => setInvoiceBooking(b)}
+                          >
+                            🖨 Print Invoice
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="ll-btn ll-btn-outline ll-btn-sm"
@@ -607,7 +720,7 @@ function HostDashboardContent({ profile: initialProfile }: { profile: Profile })
                         </button>
                       </div>
                       <span style={{ fontSize: 11.5, color: '#64746E' }}>
-                        Payment: {b.payment_method.toUpperCase()} ({b.payment_status.replace('_', ' ')})
+                        Payment: {formatPaymentMethod(b.payment_method)} ({b.payment_status.replace('_', ' ')})
                       </span>
                     </div>
 
@@ -884,6 +997,41 @@ function HostDashboardContent({ profile: initialProfile }: { profile: Profile })
                       {item.full_address || item.address || 'Not set'}
                       {item.landmark ? ` • Landmark: ${item.landmark}` : ''}
                     </div>
+                    <div className="ll-stock-inline">
+                      <label htmlFor={`stock-${item.id}`}>Qty / Stock:</label>
+                      <input
+                        id={`stock-${item.id}`}
+                        type="number"
+                        min={0}
+                        value={stockDrafts[item.id] ?? String(item.available_slots)}
+                        onChange={(e) =>
+                          setStockDrafts((prev) => ({ ...prev, [item.id]: e.target.value }))
+                        }
+                      />
+                      <button
+                        type="button"
+                        className="ll-btn ll-btn-primary ll-btn-sm"
+                        disabled={savingStockId === item.id}
+                        onClick={() => void handleQuickRestock(item)}
+                      >
+                        {savingStockId === item.id ? 'Saving...' : 'Update Qty'}
+                      </button>
+                      <span
+                        className={`ll-badge ${
+                          item.available_slots <= 0
+                            ? 'll-badge-red'
+                            : item.available_slots <= 3
+                            ? 'll-badge-amber'
+                            : 'll-badge-green'
+                        }`}
+                      >
+                        {item.available_slots <= 0
+                          ? 'Sold Out'
+                          : item.available_slots <= 3
+                          ? 'Low Stock'
+                          : 'In Stock'}
+                      </span>
+                    </div>
                     <div className="ll-btn-row" style={{ justifyContent: 'space-between', marginTop: 'auto' }}>
                       <span className={`ll-badge ${item.is_active ? 'll-badge-green' : 'll-badge-slate'}`}>
                         {item.is_active ? t('active') : t('inactive')}
@@ -910,6 +1058,13 @@ function HostDashboardContent({ profile: initialProfile }: { profile: Profile })
               </div>
             )}
           </div>
+        ) : tab === 'reports' ? (
+          <AccountReports
+            mode="host"
+            bookings={bookings}
+            listings={listings}
+            hostId={profile.id}
+          />
         ) : tab === 'inbox' ? (
           threads.length === 0 ? (
             <div className="ll-empty">
@@ -973,6 +1128,12 @@ function HostDashboardContent({ profile: initialProfile }: { profile: Profile })
             listings.forEach((l) => titleMap.set(l.id, l.title));
             void loadInbox(titleMap);
           }}
+        />
+      )}
+      {invoiceBooking && (
+        <PrintableInvoice
+          booking={invoiceBooking}
+          onClose={() => setInvoiceBooking(null)}
         />
       )}
     </div>

@@ -12,7 +12,7 @@ export type BookingStatus =
   | 'paid'
   | 'completed'
   | 'cancelled';
-export type PaymentMethod = 'upi' | 'card' | 'netbanking';
+export type PaymentMethod = 'cash' | 'upi' | 'card' | 'netbanking';
 export type PaymentStatus = 'pending' | 'advance_paid' | 'paid' | 'refunded';
 
 export interface Profile {
@@ -155,6 +155,20 @@ export function formatINR(amount: number): string {
     minimumFractionDigits: num % 1 === 0 ? 0 : 2,
     maximumFractionDigits: 2,
   })}`;
+}
+
+export function formatPaymentMethod(method: string | null | undefined): string {
+  const normalized = String(method ?? '').trim().toLowerCase();
+  if (normalized === 'cash') return 'Cash (Pay at Dine-in)';
+  if (normalized === 'upi') return 'UPI / GPay';
+  if (normalized === 'card') return 'Card';
+  if (normalized === 'netbanking') return 'Net Banking';
+  return normalized ? normalized.toUpperCase() : '—';
+}
+
+export function getLocalDateIso(date: Date = new Date()): string {
+  const local = new Date(date.getTime() - date.getTimezoneOffset() * 60000);
+  return local.toISOString().slice(0, 10);
 }
 
 export function getRoleDashboardPath(role: UserRole | string): string {
